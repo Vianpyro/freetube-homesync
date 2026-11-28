@@ -175,6 +175,12 @@ pub struct StoreServer {
     pub cursor_ahead: AtomicBool,
     /// Key ids this server refuses, as one with stricter limits than the client's would.
     pub refuse: Mutex<Vec<String>>,
+    /// Pulls claim more pages without moving the cursor.
+    pub stuck: AtomicBool,
+    /// Epoch announced by pull pages instead of `info`'s, as after a restart mid-cycle.
+    pub pull_epoch: Mutex<Option<Uuid>>,
+    /// Another device's changes, written just before the next pull.
+    pub before_pull: Mutex<Vec<Change>>,
 }
 
 /// Far in the future, so the store never clamps a test's `changed_at`.
@@ -212,6 +218,9 @@ impl StoreServer {
             pull_down: AtomicBool::default(),
             cursor_ahead: AtomicBool::default(),
             refuse: Mutex::default(),
+            stuck: AtomicBool::default(),
+            pull_epoch: Mutex::default(),
+            before_pull: Mutex::default(),
         }
     }
 
@@ -277,6 +286,21 @@ impl SyncServer for StoreServer {
         if self.cursor_ahead.load(Ordering::SeqCst) {
             return Err(SyncError::CursorAhead);
         }
+        let foreign = std::mem::take(&mut *self.before_pull.lock().unwrap());
+        self.remote(&foreign);
+        let epoch = self
+            .pull_epoch
+            .lock()
+            .unwrap()
+            .unwrap_or(self.info.lock().unwrap().epoch);
+        if self.stuck.load(Ordering::SeqCst) {
+            return Ok(PullResponse {
+                changes: Vec::new(),
+                next: since,
+                more: true,
+                epoch,
+            });
+        }
         let page = self
             .store
             .pull(self.user, since, limit)
@@ -285,7 +309,7 @@ impl SyncServer for StoreServer {
             changes: page.changes,
             next: page.next,
             more: page.more,
-            epoch: self.info.lock().unwrap().epoch,
+            epoch,
         })
     }
 }

@@ -34,6 +34,9 @@ fn t2() -> i64 {
 fn t3() -> i64 {
     1_764_300_120_000
 }
+fn t4() -> i64 {
+    1_764_300_180_000
+}
 
 type TestEngine = Engine<MemDataDir, StoreServer>;
 
@@ -206,69 +209,209 @@ async fn local_edit_is_pushed_and_base_advances() {
     assert_eq!(e.server.pushed().len(), SEEDED + 1);
 }
 
+fn queued(e: &TestEngine) -> Vec<Change> {
+    e.store.load().unwrap().0.outbox.into_values().collect()
+}
+
 #[tokio::test]
 async fn server_down_keeps_base_and_retries_everything_next_cycle() {
     let (_t, mut e) = synced().await;
-    let before = state_bytes(&e);
-    e.clock = t2;
 
-    // Push gets through, the pull fails: nothing is committed.
+    // Push gets through, the pull fails: the detection is kept, nothing else.
+    e.clock = t2;
     e.data.put(FileKind::History, history("vid1", 300));
     e.server.pull_down.store(true, Ordering::SeqCst);
     let err = e.observe().await.unwrap_err();
     assert!(matches!(err, EngineError::Sync(SyncError::Unreachable(_))));
-    assert_eq!(state_bytes(&e), before);
+    let first = queued(&e);
+    assert_eq!((first.len(), first[0].changed_at), (1, t2()));
+    let (state, base) = e.store.load().unwrap();
+    assert_eq!(state.cursor, SEEDED as i64);
+    assert_eq!(base[&hkey("vid1")], history("vid1", 300));
 
     // Fully down for a while, with another edit.
+    e.clock = t3;
     e.server.down.store(true, Ordering::SeqCst);
     e.data.put(FileKind::History, history("vid2", 500));
     let pushes = e.server.pushed().len();
     assert!(e.observe().await.is_err());
     assert_eq!(e.server.pushed().len(), pushes);
-    assert_eq!(state_bytes(&e), before);
+    let both = queued(&e);
+    assert_eq!(both[0], first[0]);
 
     e.server.down.store(false, Ordering::SeqCst);
     e.server.pull_down.store(false, Ordering::SeqCst);
-    e.clock = t3;
+    e.clock = t4;
     let r = e.observe().await.unwrap();
     assert_eq!(r.pushed, 2);
-    let keys: Vec<_> = pushed_since(&e, pushes)
-        .into_iter()
-        .map(|c| (c.key, c.changed_at))
-        .collect();
-    assert_eq!(keys, [(hkey("vid1"), t3()), (hkey("vid2"), t3())]);
+    assert_eq!(pushed_since(&e, pushes), both, "same ids, detection times");
+    assert_eq!(
+        both.iter().map(|c| c.changed_at).collect::<Vec<_>>(),
+        [t2(), t3()]
+    );
     let (state, base) = e.store.load().unwrap();
     assert_eq!(base[&hkey("vid2")], history("vid2", 500));
-    assert!(state.pending.is_empty());
+    assert!(state.pending.is_empty() && state.outbox.is_empty());
+    assert_eq!(state.cursor, SEEDED as i64 + 2);
+}
+
+#[tokio::test]
+async fn offline_edit_keeps_detection_time() {
+    let (_t, mut e) = synced().await;
+    e.server.down.store(true, Ordering::SeqCst);
+    e.data.put(FileKind::History, history("vid1", 300));
+    e.clock = t2;
+    assert!(e.observe().await.is_err());
+    let detected = queued(&e);
+    e.clock = t3;
+    assert!(e.observe().await.is_err());
+    assert_eq!(queued(&e), detected, "not re-stamped while offline");
+
+    e.server.down.store(false, Ordering::SeqCst);
+    e.clock = t4;
+    e.observe().await.unwrap();
+    let sent = pushed_since(&e, SEEDED);
+    assert_eq!(sent, detected);
+    assert_eq!(
+        (sent[0].key.clone(), sent[0].changed_at),
+        (hkey("vid1"), t2())
+    );
+}
+
+#[tokio::test]
+async fn accepted_batch_then_pull_failure_is_not_restamped() {
+    let (_t, mut e) = synced().await;
+    e.clock = t2;
+    e.data.put(FileKind::History, history("vid1", 300));
+    e.server.pull_down.store(true, Ordering::SeqCst);
+    assert!(e.observe().await.is_err());
+
+    // Another device edits the same video after our (accepted) push.
+    let theirs = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2() + 1);
+    e.server.remote(std::slice::from_ref(&theirs));
+    e.server.pull_down.store(false, Ordering::SeqCst);
+    e.clock = t3;
+    e.observe().await.unwrap();
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
+    let (state, _) = e.store.load().unwrap();
+    assert_eq!(state.pending[&hkey("vid1")], theirs);
+}
+
+#[tokio::test]
+async fn foreign_overwrite_before_the_pull_ends_in_pending() {
+    let (_t, mut e) = synced().await;
+    e.clock = t2;
+    e.data.put(FileKind::History, history("vid1", 300));
+    let theirs = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2() + 1);
+    e.server.before_pull.lock().unwrap().push(theirs.clone());
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.pulled), (1, 1));
+    let (state, _) = e.store.load().unwrap();
+    assert_eq!(state.pending[&hkey("vid1")], theirs);
+}
+
+#[tokio::test]
+async fn remote_change_matching_local_clears_pending() {
+    let (_t, mut e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.observe().await.unwrap();
+    assert!(
+        e.store
+            .load()
+            .unwrap()
+            .0
+            .pending
+            .contains_key(&hkey("vid1"))
+    );
+
+    // The other device goes back to our value: writing it would change nothing.
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 10)),
+        t3(),
+    )]);
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.pulled, 0);
+    assert!(e.store.load().unwrap().0.pending.is_empty());
+}
+
+#[tokio::test]
+async fn stuck_pull_is_a_protocol_error() {
+    let (_t, e) = synced().await;
+    e.server.stuck.store(true, Ordering::SeqCst);
+    let err = e.observe().await.unwrap_err();
+    assert!(matches!(err, EngineError::Sync(SyncError::Protocol)));
+}
+
+#[tokio::test]
+async fn epoch_change_during_the_pull_saves_nothing_past_detection() {
+    let (_t, e) = edited_after_sync().await;
+    *e.server.pull_epoch.lock().unwrap() = Some(E2);
+    let err = e.observe().await.unwrap_err();
+    assert!(matches!(err, EngineError::EpochChanged));
+    let (state, _) = e.store.load().unwrap();
+    assert_eq!((state.cursor, state.epoch), (SEEDED as i64, Some(E1)));
+    assert_eq!(state.outbox.len(), 1);
 }
 
 #[tokio::test]
 async fn emptied_playlists_are_blocked_not_pushed() {
     let (_t, mut e) = synced().await;
+    // A wrong data dir or a reinstall: the old playlists are gone, a new one appears.
     e.data.clear(FileKind::Playlists);
+    e.data.put(
+        FileKind::Playlists,
+        playlist("pl-new", "Nouvelle", &["vid5", "vid6"]),
+    );
     e.data.put(FileKind::History, history("vid1", 300));
     e.clock = t2;
     let blocked = vec![Collection::Playlists, Collection::PlaylistItems];
 
     let r = e.observe().await.unwrap();
-    assert_eq!((r.pushed, &r.blocked), (1, &blocked));
-    assert_eq!(pushed_since(&e, SEEDED)[0].key, hkey("vid1"));
+    assert_eq!((r.pushed, &r.blocked), (4, &blocked));
+    let sent = pushed_since(&e, SEEDED);
+    assert!(sent.iter().all(|c| c.doc.is_some()), "no deletion sent");
+    assert!(sent.iter().any(|c| c.key.id == "pl-new"));
     let (state, base) = e.store.load().unwrap();
     assert_eq!(state.blocked, blocked);
-    assert_eq!(base.len(), SEEDED, "blocked deletions stay in the base");
+    assert_eq!(base.len(), SEEDED + 3, "blocked deletions stay in the base");
     assert_eq!(base[&hkey("vid1")], history("vid1", 300));
 
-    // Still flagged next cycle, still nothing sent.
+    // Still flagged next cycle, though the new playlist dilutes the ratio; nothing sent.
     let r = e.observe().await.unwrap();
     assert_eq!((r.pushed, r.blocked), (0, blocked));
-    assert_eq!(e.server.pushed().len(), SEEDED + 1);
+    assert_eq!(e.server.pushed().len(), SEEDED + 4);
+
+    // The right folder is back (and the new playlist renamed): nothing is blocked any more.
+    e.data.put(
+        FileKind::Playlists,
+        playlist("pl-music", "Musique", &["vid1", "vid2"]),
+    );
+    e.data.put(
+        FileKind::Playlists,
+        playlist("pl-later", "Plus tard", &["vid3", "vid4"]),
+    );
+    e.data.put(
+        FileKind::Playlists,
+        playlist("pl-new", "Renommée", &["vid5", "vid6"]),
+    );
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.blocked.len()), (1, 0));
+    assert!(e.store.load().unwrap().0.blocked.is_empty());
 }
 
 #[tokio::test]
 async fn confirm_once_lets_them_through() {
     let (_t, e) = synced().await;
     e.data.clear(FileKind::Playlists);
-    assert!(!e.observe().await.unwrap().blocked.is_empty());
+    let blocked = vec![Collection::Playlists, Collection::PlaylistItems];
+    assert_eq!(e.observe().await.unwrap().blocked, blocked);
+    assert_eq!(e.observe().await.unwrap().blocked, blocked, "listed once");
 
     let (mut state, base) = e.store.load().unwrap();
     state.allow_deletions_once = true;
@@ -339,6 +482,15 @@ async fn invalid_and_rejected_changes_are_held_not_repushed() {
     assert_eq!(state.held.len(), 2);
     let big = state.held.iter().find(|c| c.key == hkey("vidbig")).unwrap();
     assert_eq!(big.doc, Some(huge("vidbig", 2)));
+
+    // Once the server takes vid3, it is no longer shown as held.
+    e.server.refuse.lock().unwrap().clear();
+    e.data.put(FileKind::History, history("vid3", 50));
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.held), (1, 0));
+    let (state, _) = e.store.load().unwrap();
+    let held: Vec<_> = state.held.iter().map(|c| c.key.clone()).collect();
+    assert_eq!(held, [hkey("vidbig")]);
 }
 
 #[tokio::test]
@@ -471,9 +623,14 @@ async fn cursor_ahead_resets_and_redoes_union() {
     let pushed = e.server.pushed();
     assert_eq!(pushed[0].key, hkey("vid1"));
     assert_union(&pushed[1..]);
+    assert!(
+        pushed[1..].contains(&pushed[0]),
+        "the redo replays the queued edit"
+    );
     let (state, base) = e.store.load().unwrap();
     assert!(state.first_sync_done);
-    // 1 row from the aborted attempt (vid1, which the redo then ties) + 12 from the redo.
+    assert!(state.pending.is_empty() && state.outbox.is_empty());
+    // vid1 from the aborted attempt (replayed, not rewritten) + 12 from the redo.
     assert_eq!(state.cursor, SEEDED as i64);
     assert_eq!(base[&hkey("vid1")], history("vid1", 300));
 }
@@ -481,10 +638,11 @@ async fn cursor_ahead_resets_and_redoes_union() {
 #[tokio::test]
 async fn repeated_cursor_ahead_is_an_error() {
     let (_t, e) = edited_after_sync().await;
-    let before = state_bytes(&e);
     e.server.cursor_ahead.store(true, Ordering::SeqCst);
     let err = e.observe().await.unwrap_err();
     assert!(matches!(err, EngineError::Sync(SyncError::CursorAhead)));
     assert_eq!(e.server.pulls.lock().unwrap().len(), 3);
-    assert_eq!(state_bytes(&e), before);
+    let (state, _) = e.store.load().unwrap();
+    assert_eq!(state.outbox.len(), 1, "the edit is still queued");
+    assert_eq!(state.epoch, Some(E1));
 }

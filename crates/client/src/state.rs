@@ -21,6 +21,10 @@ pub struct State {
     /// Remote changes not yet written to FreeTube's files (latest per key).
     #[serde(with = "pairs")]
     pub pending: BTreeMap<EntryKey, Change>,
+    /// Local changes detected but not yet acknowledged by the server, stamped once at
+    /// detection so a retry keeps its id and time (latest per key).
+    #[serde(default, with = "pairs")]
+    pub outbox: BTreeMap<EntryKey, Change>,
     /// Rejected changes: shown by `status`, never sent again.
     pub held: Vec<Change>,
     /// Collections flagged by the mass-deletion guard.
@@ -37,6 +41,7 @@ impl State {
             epoch: None,
             first_sync_done: false,
             pending: BTreeMap::new(),
+            outbox: BTreeMap::new(),
             held: Vec::new(),
             blocked: Vec::new(),
             allow_deletions_once: false,
@@ -177,6 +182,7 @@ mod tests {
         assert_eq!(sb.cursor, 0);
         assert!(sb.epoch.is_none() && !sb.first_sync_done && !sb.allow_deletions_once);
         assert!(sb.pending.is_empty() && sb.held.is_empty() && sb.blocked.is_empty());
+        assert!(sb.outbox.is_empty());
     }
 
     #[test]
@@ -190,6 +196,7 @@ mod tests {
         st.pending
             .insert(key("a"), change("a", Some(json!({"x": 1}))));
         st.held.push(change("h", Some(json!({"y": 2}))));
+        st.outbox.insert(key("o"), change("o", None));
         st.blocked.push(Collection::Profiles);
         let mut base = Entries::new();
         base.insert(key("b"), json!({"z": [1, 2]}));
@@ -205,6 +212,19 @@ mod tests {
         s.save(&st, &base).unwrap();
         let (loaded, _) = s.load().unwrap();
         assert_eq!(loaded.pending[&key("a")].doc, None);
+    }
+
+    #[test]
+    fn state_without_outbox_loads_with_an_empty_one() {
+        let (_t, s) = store();
+        let (st, base) = s.load().unwrap();
+        s.save(&st, &base).unwrap();
+        let path = s.dir.join(FILE);
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        disk.as_object_mut().unwrap().remove("outbox").unwrap();
+        fs::write(&path, disk.to_string()).unwrap();
+        assert_eq!(s.load().unwrap(), (st, base));
     }
 
     #[test]
