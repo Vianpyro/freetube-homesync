@@ -288,3 +288,58 @@ async fn failed_refresh_reports_jwks_unavailable_then_throttles() {
     assert_invalid(&v, &t).await;
     assert_eq!(s.hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn rs256_token_verifies_and_pinned_algorithm_is_enforced() {
+    use jsonwebtoken::Algorithm;
+    let idp = TestIdp::rsa();
+    let v = local(&idp, None);
+    assert!(v.verify(&idp.token(claims(ISS))).await.is_ok());
+    // The JWK is labelled RS256: the same key must not verify RS512 or PS256 tokens.
+    for alg in [Algorithm::RS512, Algorithm::PS256] {
+        assert_invalid(&v, &idp.token_with_alg(alg, claims(ISS))).await;
+    }
+}
+
+#[tokio::test]
+async fn jwk_labelled_with_another_algorithm_is_rejected() {
+    use jsonwebtoken::jwk::KeyAlgorithm;
+    let mut idp = TestIdp::new();
+    idp.jwks.keys[0].common.key_algorithm = Some(KeyAlgorithm::RS256);
+    assert_invalid(&local(&idp, None), &idp.token(claims(ISS))).await;
+    idp.jwks.keys[0].common.key_algorithm = None; // unpinned keys are fine
+    assert!(
+        local(&idp, None)
+            .verify(&idp.token(claims(ISS)))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn keys_not_meant_for_signature_verification_are_rejected() {
+    use jsonwebtoken::jwk::{KeyOperations, PublicKeyUse};
+    let mut idp = TestIdp::new();
+    let t = idp.token(claims(ISS));
+    idp.jwks.keys[0].common.public_key_use = Some(PublicKeyUse::Encryption);
+    assert_invalid(&local(&idp, None), &t).await;
+    idp.jwks.keys[0].common.public_key_use = Some(PublicKeyUse::Signature);
+    idp.jwks.keys[0].common.key_operations = Some(vec![KeyOperations::Encrypt]);
+    assert_invalid(&local(&idp, None), &t).await;
+    idp.jwks.keys[0].common.key_operations = Some(vec![KeyOperations::Verify]);
+    assert!(local(&idp, None).verify(&t).await.is_ok());
+}
+
+#[tokio::test]
+async fn refresh_is_retried_once_the_interval_has_elapsed() {
+    let idp = TestIdp::new();
+    let s = stub(good_doc, &idp.jwks).await;
+    let v = discover(&s)
+        .await
+        .unwrap()
+        .with_min_refresh_interval(std::time::Duration::ZERO);
+    for expected in [2, 3] {
+        assert_invalid(&v, &TestIdp::with_kid("ghost").token(claims(&s.base))).await;
+        assert_eq!(s.hits.load(Ordering::SeqCst), expected);
+    }
+}

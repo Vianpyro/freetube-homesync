@@ -2,9 +2,10 @@
 //!
 //! Errors never carry the token or its claims.
 
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -60,6 +61,7 @@ pub struct Verifier {
     http: reqwest::Client,
     /// Held across a refresh so concurrent unknown-kid tokens trigger a single fetch.
     last_refresh: Mutex<Option<Instant>>,
+    min_refresh: Duration,
 }
 
 async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T, AuthError> {
@@ -89,7 +91,16 @@ impl Verifier {
             jwks_uri: Some(doc.jwks_uri),
             http,
             last_refresh: Mutex::new(None),
+            min_refresh: MIN_REFRESH_INTERVAL,
         })
+    }
+
+    /// Test hook: shortens the refresh throttle so expiry can be tested without sleeping.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_min_refresh_interval(mut self, interval: Duration) -> Self {
+        self.min_refresh = interval;
+        self
     }
 
     /// Fixed key set, never refreshed (tests).
@@ -100,6 +111,7 @@ impl Verifier {
             jwks_uri: None,
             http: reqwest::Client::new(),
             last_refresh: Mutex::new(None),
+            min_refresh: MIN_REFRESH_INTERVAL,
         }
     }
 
@@ -110,6 +122,9 @@ impl Verifier {
         }
         let kid = header.kid.ok_or(AuthError::Invalid)?;
         let jwk = self.find_key(&kid).await?;
+        if !key_fits(&jwk, header.alg) {
+            return Err(AuthError::Invalid);
+        }
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| AuthError::Invalid)?;
 
         let mut validation = Validation::new(header.alg);
@@ -134,7 +149,7 @@ impl Verifier {
         })
     }
 
-    async fn find_key(&self, kid: &str) -> Result<jsonwebtoken::jwk::Jwk, AuthError> {
+    async fn find_key(&self, kid: &str) -> Result<Jwk, AuthError> {
         if let Some(jwk) = self.jwks.read().await.find(kid) {
             return Ok(jwk.clone());
         }
@@ -149,7 +164,7 @@ impl Verifier {
             return Ok(());
         };
         let mut last = self.last_refresh.lock().await;
-        if last.is_some_and(|t| t.elapsed() < MIN_REFRESH_INTERVAL) {
+        if last.is_some_and(|t| t.elapsed() < self.min_refresh) {
             return Ok(());
         }
         *last = Some(Instant::now());
@@ -165,4 +180,18 @@ fn claim_matches(claim: &Value, wanted: &str) -> bool {
         Value::Array(items) => items.iter().any(|v| v.as_str() == Some(wanted)),
         _ => false,
     }
+}
+
+/// The key must be meant for signatures and, when it pins an algorithm, for this one.
+fn key_fits(jwk: &Jwk, alg: Algorithm) -> bool {
+    let common = &jwk.common;
+    let alg_ok = common
+        .key_algorithm
+        .is_none_or(|k| Algorithm::from_str(&k.to_string()).ok() == Some(alg));
+    let use_ok = !matches!(common.public_key_use, Some(PublicKeyUse::Encryption));
+    let ops_ok = common
+        .key_operations
+        .as_ref()
+        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+    alg_ok && use_ok && ops_ok
 }
