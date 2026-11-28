@@ -15,13 +15,15 @@ serde.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 axum.workspace = true
 governor.workspace = true
+http-body-util = "0.1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"
 tower.workspace = true
+futures-util = "0.3"
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 rand = "0.8"
 rsa = "0.9"
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }

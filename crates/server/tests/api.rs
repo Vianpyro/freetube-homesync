@@ -545,3 +545,183 @@ fn errors_map_to_fixed_codes_without_echoing_anything() {
     let sqlite = StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows);
     assert_eq!(status(sqlite.into()), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+// ---- review round 1 ----
+
+#[tokio::test]
+async fn unauthenticated_oversized_body_is_401_not_413() {
+    let a = app(&[("FTSYNC_MAX_BODY_BYTES", "1000")]);
+    let req = Request::post("/v1/changes")
+        .body(Body::from("x".repeat(5000)))
+        .unwrap();
+    let (s, _, v) = a.send(req).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&v), "unauthorized");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_never_completes_times_out_with_408() {
+    let a = app(&[]);
+    let never = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    let req = Request::post("/v1/changes")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", a.token("alice")),
+        )
+        .body(Body::from_stream(never))
+        .unwrap();
+    let (s, _, v) = a.send(req).await;
+    assert_eq!(s, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(error_code(&v), "timeout");
+}
+
+#[tokio::test]
+async fn not_found_and_method_not_allowed_have_json_bodies() {
+    let a = app(&[]);
+    let (s, _, v) = a
+        .send(Request::get("/nope").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!((s, error_code(&v)), (StatusCode::NOT_FOUND, "not_found"));
+    let (s, _, v) = a
+        .send(Request::post("/healthz").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(
+        (s, error_code(&v)),
+        (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+    );
+}
+
+#[tokio::test]
+async fn real_ip_header_list_uses_the_first_element() {
+    let a = app(&[
+        ("FTSYNC_RATE_PER_MIN_IP", "1"),
+        ("FTSYNC_REAL_IP_HEADER", "X-Forwarded-For"),
+    ]);
+    let go = |h| {
+        a.send(from_peer(
+            "/healthz",
+            "10.0.0.1:1",
+            Some(("x-forwarded-for", h)),
+        ))
+    };
+    assert_eq!(go("1.1.1.1, 10.0.0.1").await.0, StatusCode::OK);
+    assert_eq!(go("2.2.2.2, 10.0.0.1").await.0, StatusCode::OK);
+    assert_eq!(
+        go(" 1.1.1.1 ,10.0.0.9").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn ipv6_clients_share_a_bucket_per_64_prefix() {
+    let a = app(&[("FTSYNC_RATE_PER_MIN_IP", "1")]);
+    let go = |peer| a.send(from_peer("/healthz", peer, None));
+    assert_eq!(go("[2001:db8:0:1::1]:1").await.0, StatusCode::OK);
+    assert_eq!(
+        go("[2001:db8:0:1:ffff::2]:1").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(go("[2001:db8:0:2::1]:1").await.0, StatusCode::OK);
+}
+
+#[test]
+fn config_rejects_zero_sizes_and_hostless_issuer() {
+    for (name, value) in [
+        ("FTSYNC_MAX_BODY_BYTES", "0"),
+        ("FTSYNC_QUOTA_ENTRIES", "0"),
+        ("FTSYNC_ISSUER", "https://"),
+        ("FTSYNC_ISSUER", "https:///path"),
+    ] {
+        let err = config(&[(name, value)]).unwrap_err();
+        assert!(err.contains(name), "{name}={value}: {err}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuf {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let me = self.clone();
+        let sub = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || me.clone())
+            .finish();
+        tracing::subscriber::set_default(sub)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn access_log_names_the_user_even_on_errors_and_never_the_token() {
+    let logs = LogBuf::default();
+    let _guard = logs.capture();
+    let a = app(&[("FTSYNC_RATE_PER_MIN_USER", "1")]);
+    let t = a.token("alice");
+    assert_eq!(
+        a.get("/v1/changes?limit=0", Some(&t)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let line = logs.text();
+    assert!(
+        line.contains(r#""status":400"#) && line.contains(r#""user_id":1"#),
+        "{line}"
+    );
+    assert!(line.contains("/v1/changes"), "{line}");
+    // second call: user rate limit, still attributed
+    assert_eq!(
+        a.get("/v1/changes", Some(&t)).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let line = logs.text();
+    assert!(
+        line.contains(r#""status":429"#) && line.matches(r#""user_id":1"#).count() == 2,
+        "{line}"
+    );
+    assert_eq!(a.get("/v1/changes", None).await.0, StatusCode::UNAUTHORIZED);
+    let all = logs.text();
+    assert_eq!(all.matches("user_id").count(), 2, "{all}");
+    assert!(!all.contains(&t));
+}
+
+#[test]
+fn sqlite_errors_are_logged_with_their_message() {
+    use ftsync_server::api::ApiError;
+    use ftsync_server::store::StoreError;
+    let logs = LogBuf::default();
+    let _guard = logs.capture();
+    let _ = ApiError::from(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+    assert!(
+        logs.text().contains("Query returned no rows"),
+        "{}",
+        logs.text()
+    );
+}
+
+#[tokio::test]
+async fn a_failing_body_stream_is_400() {
+    let a = app(&[]);
+    let broken =
+        futures_util::stream::iter([Err::<axum::body::Bytes, _>(std::io::Error::other("x"))]);
+    let req = Request::post("/v1/changes")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", a.token("alice")),
+        )
+        .body(Body::from_stream(broken))
+        .unwrap();
+    assert_eq!(a.send(req).await.0, StatusCode::BAD_REQUEST);
+}

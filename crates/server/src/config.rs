@@ -1,7 +1,7 @@
 //! Server settings, read once from `FTSYNC_*` environment variables.
 
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -36,15 +36,22 @@ fn rate(get: &impl Fn(&str) -> Option<String>, name: &str, default: &str) -> Res
     Ok(parsed::<NonZeroU32>(get, name, default)?.get())
 }
 
+fn size(get: &impl Fn(&str) -> Option<String>, name: &str, default: &str) -> Result<usize, String> {
+    Ok(parsed::<NonZeroUsize>(get, name, default)?.get())
+}
+
 fn required(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<String, String> {
     get(name).ok_or_else(|| format!("{name} is required"))
 }
 
 fn https_issuer(issuer: String) -> Result<String, String> {
-    if issuer.starts_with("https://") {
+    let host = issuer
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next());
+    if host.is_some_and(|h| !h.is_empty()) {
         Ok(issuer)
     } else {
-        Err("FTSYNC_ISSUER must start with https://".into())
+        Err("FTSYNC_ISSUER must be an https:// URL with a host".into())
     }
 }
 
@@ -68,8 +75,8 @@ fn claim(raw: &str) -> Result<(String, String), String> {
 /// Body cap, entry quota, per-user and per-IP requests per minute.
 fn limits(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize, u32, u32), String> {
     Ok((
-        parsed(get, "FTSYNC_MAX_BODY_BYTES", "8388608")?,
-        parsed(get, "FTSYNC_QUOTA_ENTRIES", "500000")?,
+        size(get, "FTSYNC_MAX_BODY_BYTES", "8388608")?,
+        size(get, "FTSYNC_QUOTA_ENTRIES", "500000")?,
         rate(get, "FTSYNC_RATE_PER_MIN_USER", "120")?,
         rate(get, "FTSYNC_RATE_PER_MIN_IP", "300")?,
     ))
