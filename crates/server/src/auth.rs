@@ -85,6 +85,27 @@ async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Res
         .map_err(|e| describe(&e))
 }
 
+/// Runs `attempt` until it succeeds, at most `1 + retries` times, sleeping `first`, then twice
+/// as long each time, between tries; each failure is logged (its text must hold no secret).
+pub async fn with_backoff<T, F: Future<Output = Result<T, String>>>(
+    mut attempt: impl FnMut() -> F,
+    first: Duration,
+    retries: u32,
+) -> Result<T, String> {
+    let mut delay = first;
+    for _ in 0..retries {
+        match attempt().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in_s = delay.as_secs(), "attempt failed, retrying")
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+    }
+    attempt().await
+}
+
 /// Equal, or equal once one trailing slash is ignored on either side.
 fn same_issuer(a: &str, b: &str) -> bool {
     a.strip_suffix('/').unwrap_or(a) == b.strip_suffix('/').unwrap_or(b)

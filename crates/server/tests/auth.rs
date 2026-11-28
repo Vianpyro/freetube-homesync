@@ -339,3 +339,44 @@ async fn discover_explains_why_it_failed_without_secrets() {
         .unwrap();
     assert!(e.contains("127.0.0.1:1"), "{e}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn backoff_retries_with_doubling_delays_until_success() {
+    use ftsync_server::auth::with_backoff;
+    use std::time::Duration;
+    let start = tokio::time::Instant::now();
+    let mut calls = 0;
+    let r = with_backoff(
+        || {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n < 3 {
+                    Err(format!("down {n}"))
+                } else {
+                    Ok(n)
+                }
+            }
+        },
+        Duration::from_secs(2),
+        6,
+    )
+    .await;
+    assert_eq!(r, Ok(3));
+    assert_eq!(start.elapsed(), Duration::from_secs(2 + 4));
+
+    let start = tokio::time::Instant::now();
+    let mut calls = 0;
+    let r: Result<(), String> = with_backoff(
+        || {
+            calls += 1;
+            let n = calls;
+            async move { Err(format!("down {n}")) }
+        },
+        Duration::from_secs(2),
+        2,
+    )
+    .await;
+    assert_eq!(r, Err("down 3".into()));
+    assert_eq!(start.elapsed(), Duration::from_secs(2 + 4));
+}

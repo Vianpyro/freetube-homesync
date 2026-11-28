@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ftsync_server::api::{AppState, now_ms, router};
-use ftsync_server::auth::{AuthConfig, Verifier};
+use ftsync_server::auth::{AuthConfig, Verifier, with_backoff};
 use ftsync_server::config::ServerConfig;
 use ftsync_server::store::Store;
 use tokio::net::TcpListener;
@@ -87,14 +87,22 @@ async fn verifier(cfg: &ServerConfig) -> Result<Verifier, String> {
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| format!("cannot build HTTP client: {e}"))?;
-    let auth = AuthConfig {
+    // The IdP may boot after us: retry for 2 + 4 + ... + 64 s, about two minutes.
+    with_backoff(
+        || Verifier::discover_explained(auth_config(cfg), http.clone()),
+        Duration::from_secs(2),
+        6,
+    )
+    .await
+    .map_err(|e| format!("cannot load the OIDC keys of {}: {e}", cfg.issuer))
+}
+
+fn auth_config(cfg: &ServerConfig) -> AuthConfig {
+    AuthConfig {
         issuer: cfg.issuer.clone(),
         audience: cfg.audience.clone(),
         required_claim: cfg.required_claim.clone(),
-    };
-    Verifier::discover_explained(auth, http)
-        .await
-        .map_err(|e| format!("cannot load the OIDC keys of {}: {e}", cfg.issuer))
+    }
 }
 
 /// Every minute, starting now: drops limiter entries whose quota is fully replenished and
