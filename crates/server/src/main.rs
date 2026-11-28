@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ftsync_server::api::{AppState, router};
+use ftsync_server::api::{AppState, now_ms, router};
 use ftsync_server::auth::{AuthConfig, Verifier};
 use ftsync_server::config::ServerConfig;
 use ftsync_server::store::Store;
@@ -48,7 +48,7 @@ async fn with_store(cfg: ServerConfig, store: Store) -> Result<(), String> {
 
 async fn listen(state: AppState) -> Result<(), String> {
     tracing::info!(addr = %state.cfg.bind, "listening");
-    prune_limiters(&state);
+    maintenance(&state);
     let listener = bind(state.cfg.bind).await?;
     serve(listener, state).await
 }
@@ -97,17 +97,26 @@ async fn verifier(cfg: &ServerConfig) -> Result<Verifier, String> {
         .map_err(|e| format!("cannot load the OIDC keys of {}: {e}", cfg.issuer))
 }
 
-/// Drops limiter entries whose quota is fully replenished.
-fn prune_limiters(state: &AppState) {
-    let limits = state.limits.clone();
+/// Every minute, starting now: drops limiter entries whose quota is fully replenished and
+/// change ids past their replay retention.
+fn maintenance(state: &AppState) {
+    let (limits, store) = (state.limits.clone(), state.store.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
             limits.ip.retain_recent();
             limits.user.retain_recent();
+            prune_seen(store.clone()).await;
         }
     });
+}
+
+async fn prune_seen(store: Arc<Store>) {
+    let pruned = tokio::task::spawn_blocking(move || store.prune_seen(now_ms())).await;
+    if let Ok(Err(e)) = pruned {
+        tracing::error!(error = %e, "cannot prune seen change ids");
+    }
 }
 
 async fn shutdown() {

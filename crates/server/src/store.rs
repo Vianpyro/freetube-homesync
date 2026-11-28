@@ -35,7 +35,9 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, iss TEXT NOT NULL, sub TEXT NOT NULL, UNIQUE(iss, sub));
 CREATE TABLE IF NOT EXISTS seen (
-    user_id INTEGER NOT NULL, change_id TEXT NOT NULL, PRIMARY KEY(user_id, change_id));
+    user_id INTEGER NOT NULL, change_id TEXT NOT NULL, seen_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, change_id));
+CREATE INDEX IF NOT EXISTS seen_age ON seen(seen_at);
 CREATE TABLE IF NOT EXISTS state (
     user_id INTEGER NOT NULL, collection TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '',
     key_id TEXT NOT NULL, doc TEXT NULL, changed_at INTEGER NOT NULL, device_id TEXT NOT NULL,
@@ -43,6 +45,11 @@ CREATE TABLE IF NOT EXISTS state (
     PRIMARY KEY(user_id, collection, parent, key_id));
 CREATE INDEX IF NOT EXISTS state_seq ON state(user_id, seq);
 CREATE TABLE IF NOT EXISTS counters (user_id INTEGER PRIMARY KEY, seq INTEGER NOT NULL);";
+
+/// How long a change id is remembered for replay detection (a week of retries, in ms).
+pub const SEEN_RETENTION_MS: i64 = 7 * 24 * 3_600_000;
+/// A pull page stops before its docs exceed this many bytes (but holds at least one row).
+const MAX_PULL_BYTES: usize = 8 * 1024 * 1024;
 
 const COLUMNS: &str = "collection, parent, key_id, doc, changed_at, device_id, change_id";
 
@@ -90,8 +97,8 @@ fn apply(
     seq: &mut i64,
 ) -> rusqlite::Result<bool> {
     let fresh = tx.execute(
-        "INSERT OR IGNORE INTO seen (user_id, change_id) VALUES (?1, ?2)",
-        rusqlite::params![user, c.id.to_string()],
+        "INSERT OR IGNORE INTO seen (user_id, change_id, seen_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![user, c.id.to_string(), now_ms],
     )?;
     if fresh == 0 {
         return Ok(true);
@@ -298,20 +305,49 @@ impl Store {
         ))?;
         // One row beyond the limit tells whether more remain.
         let fetch = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
-        let mut rows = stmt
-            .query_map(rusqlite::params![user, since, fetch], |r| {
-                Ok((change_from_row(r)?, r.get::<_, i64>(7)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next = rows.last().map_or(since, |(_, seq)| *seq);
-        Ok(PullPage {
-            changes: rows.into_iter().map(|(c, _)| c).collect(),
-            next,
-            more,
-        })
+        let rows = stmt.query_map(rusqlite::params![user, since, fetch], |r| {
+            let size = r.get::<_, Option<String>>(3)?.map_or(0, |d| d.len());
+            Ok((change_from_row(r)?, r.get::<_, i64>(7)?, size))
+        })?;
+        Ok(page(rows, since, limit)?)
     }
+
+    /// Forgets change ids seen more than `SEEN_RETENTION_MS` before `now_ms`; returns how many.
+    pub fn prune_seen(&self, now_ms: i64) -> Result<usize, StoreError> {
+        Ok(self.lock().execute(
+            "DELETE FROM seen WHERE seen_at < ?1",
+            [now_ms - SEEN_RETENTION_MS],
+        )?)
+    }
+}
+
+type PulledRow = rusqlite::Result<(Change, i64, usize)>;
+
+/// Rows in order until `limit` of them or `MAX_PULL_BYTES` of docs; the first always fits.
+fn page(
+    rows: impl Iterator<Item = PulledRow>,
+    since: i64,
+    limit: usize,
+) -> rusqlite::Result<PullPage> {
+    let (mut changes, mut bytes, mut next) = (Vec::new(), 0, since);
+    for row in rows {
+        let (change, seq, size) = row?;
+        bytes += size;
+        if changes.len() == limit || (!changes.is_empty() && bytes > MAX_PULL_BYTES) {
+            return Ok(PullPage {
+                changes,
+                next,
+                more: true,
+            });
+        }
+        changes.push(change);
+        next = seq;
+    }
+    Ok(PullPage {
+        changes,
+        next,
+        more: false,
+    })
 }
 
 fn versioned(c: &Change) -> Versioned {
@@ -490,6 +526,46 @@ mod tests {
             .unwrap();
         assert!(s.pull(u, 1, 10).unwrap().changes.is_empty());
         assert!(matches!(s.pull(u, 2, 10), Err(StoreError::CursorAhead)));
+    }
+
+    #[test]
+    fn pull_pages_stop_at_the_byte_cap() {
+        let (s, u) = store();
+        // 65_536 bytes once serialized: 128 of them are exactly MAX_PULL_BYTES
+        let doc = json!("x".repeat(65_534));
+        let batch: Vec<_> = (1..=130)
+            .map(|n| change(n, &format!("k{n}"), Some(doc.clone()), 10, 1))
+            .collect();
+        s.push(u, &batch, NOW, 1000).unwrap();
+        let p1 = s.pull(u, 0, 1000).unwrap();
+        assert_eq!((p1.changes.len(), p1.next, p1.more), (128, 128, true));
+        let p2 = s.pull(u, p1.next, 1000).unwrap();
+        assert_eq!((p2.changes.len(), p2.next, p2.more), (2, 130, false));
+    }
+
+    #[test]
+    fn a_doc_over_the_byte_cap_still_comes_alone() {
+        let (s, u) = store();
+        let huge = json!("x".repeat(MAX_PULL_BYTES));
+        let batch = [
+            change(1, "a", Some(huge.clone()), 10, 1),
+            change(2, "b", Some(huge), 10, 1),
+        ];
+        s.push(u, &batch, NOW, 10).unwrap();
+        let p1 = s.pull(u, 0, 10).unwrap();
+        assert_eq!((p1.changes.len(), p1.next, p1.more), (1, 1, true));
+    }
+
+    #[test]
+    fn seen_ids_are_forgotten_after_the_retention() {
+        let (s, u) = store();
+        s.push(u, &[change(1, "a", None, 10, 1)], NOW, 10).unwrap();
+        s.push(u, &[change(2, "b", None, 10, 1)], NOW + 1, 10)
+            .unwrap();
+        assert_eq!(s.prune_seen(NOW + SEEN_RETENTION_MS).unwrap(), 0);
+        assert_eq!(s.prune_seen(NOW + SEEN_RETENTION_MS + 1).unwrap(), 1);
+        assert_eq!(s.prune_seen(NOW + SEEN_RETENTION_MS + 1).unwrap(), 0);
+        assert_eq!(s.prune_seen(NOW + SEEN_RETENTION_MS + 2).unwrap(), 1);
     }
 
     #[test]
