@@ -74,7 +74,7 @@ Règles de `parse` : une ligne JSON par ligne non vide, la dernière occurrence 
 
 `serialize` : index d'abord (ordre de `fieldName`), puis documents (ordre de `_id`), une ligne JSON compacte chacun, `\n` final.
 
-- [ ] **Step 1: Tests dans `nedb.rs` (`#[cfg(test)]`)**
+- [x] **Step 1: Tests dans `nedb.rs` (`#[cfg(test)]`)**
 
 ```rust
 #[test] fn last_line_wins_and_deleted_removes() {
@@ -102,10 +102,10 @@ Règles de `parse` : une ligne JSON par ligne non vide, la dernière occurrence 
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL (fonctions absentes).
-- [ ] **Step 3:** Implémenter `parse` / `serialize` selon les règles ci-dessus.
-- [ ] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; `scripts/cargo.sh clippy --workspace --all-targets -- -D warnings` → aucun avertissement.
-- [ ] **Step 5:** `git add -A && git commit -m "feat(core): parse and serialize NeDB datafiles"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL (fonctions absentes).
+- [x] **Step 3:** Implémenter `parse` / `serialize` selon les règles ci-dessus.
+- [x] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; `scripts/cargo.sh clippy --workspace --all-targets -- -D warnings` → aucun avertissement.
+- [x] **Step 5:** `git add -A && git commit -m "feat(core): parse and serialize NeDB datafiles"`
 
 ---
 
@@ -145,7 +145,7 @@ Règles (`parent` vaut `None` sauf mention) :
 
 `rebuild` recopie toujours `previous.indexes`. Un doc sans la clé requise (`videoId`, `playlistItemId`, `sub.id`) dans un fichier valide : `extract` le **garde** sous `id = "_id:" + _id` pour ne rien perdre, et `rebuild` le réécrit tel quel.
 
-- [ ] **Step 1: Tests dans `extract.rs`**
+- [x] **Step 1: Tests dans `extract.rs`**
 
 ```rust
 #[test] fn roundtrip_is_identity_for_every_kind() { /* pour chaque FileKind, fixture inline réaliste :
@@ -163,10 +163,10 @@ Règles (`parent` vaut `None` sauf mention) :
 #[test] fn doc_without_video_id_is_kept() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
-- [ ] **Step 3:** Implémenter `model.rs` et `extract.rs` selon le tableau.
-- [ ] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(core): extract FreeTube entries and rebuild datafiles"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
+- [x] **Step 3:** Implémenter `model.rs` et `extract.rs` selon le tableau.
+- [x] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(core): extract FreeTube entries and rebuild datafiles"`
 
 ---
 
@@ -196,7 +196,7 @@ Règles (`parent` vaut `None` sauf mention) :
   ```
   `changed_at` en millisecondes Unix. `mass_deletions` renvoie les collections où `base` a au moins `min_entries` entrées et où les suppressions dépassent `max_ratio` de celles-ci (le client utilisera 20 et 0.5).
 
-- [ ] **Step 1: Tests dans `merge.rs`**
+- [x] **Step 1: Tests dans `merge.rs`**
 
 ```rust
 #[test] fn later_change_beats_and_device_id_breaks_ties() {}
@@ -211,10 +211,10 @@ Règles (`parent` vaut `None` sauf mention) :
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
-- [ ] **Step 3:** Implémenter.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(core): diff, last-write-wins merge and mass-deletion guard"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
+- [x] **Step 3:** Implémenter.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(core): diff, last-write-wins merge and mass-deletion guard"`
 
 ---
 
@@ -227,10 +227,10 @@ Règles (`parent` vaut `None` sauf mention) :
 - Consumes: `parse`, `serialize`, `extract`, `rebuild`, `FileKind::ALL`.
 - `cargo run -p ftsync-core --example inspect -- <dossier>` : pour chaque fichier présent, affiche le nombre de docs, d'index et d'entrées par collection, puis vérifie `extract(rebuild(extract(d), d)) == extract(d)` et `parse(serialize(d)) == d`. Code de sortie 1 si une vérification échoue. N'écrit **rien** dans le dossier.
 
-- [ ] **Step 1:** Implémenter l'exemple.
-- [ ] **Step 2:** Copier (lecture seule) les `.db` de FreeTube Windows de Vianney dans un dossier temporaire **hors du dépôt**, FreeTube fermé : `mkdir -p /tmp/ft && cp "$APPDATA/FreeTube/"*.db /tmp/ft/`.
-- [ ] **Step 3:** `MSYS_NO_PATHCONV=1 docker run --rm -v ftsync-registry:/usr/local/cargo/registry -v "$PWD":/w -v /tmp/ft:/ft:ro -w /w rust:1-bookworm cargo run -p ftsync-core --example inspect -- /ft` → toutes les vérifications OK. Noter dans le message de commit (sans données personnelles) : présence d'index, présence de `timeAdded` sur les vidéos de playlist, forme de l'`_id` du profil principal. Si l'ordre des playlists ou la clé d'une entrée ne tient pas, corriger la règle de Task 2 avec un test avant de continuer.
-- [ ] **Step 4:** `rm -rf /tmp/ft` puis `git commit -m "feat(core): add inspect example for real FreeTube data"`
+- [x] **Step 1:** Implémenter l'exemple.
+- [x] **Step 2:** Copier (lecture seule) les `.db` de FreeTube Windows de Vianney dans un dossier temporaire **hors du dépôt**, FreeTube fermé : `mkdir -p /tmp/ft && cp "$APPDATA/FreeTube/"*.db /tmp/ft/`.
+- [x] **Step 3:** `MSYS_NO_PATHCONV=1 docker run --rm -v ftsync-registry:/usr/local/cargo/registry -v "$PWD":/w -v /tmp/ft:/ft:ro -w /w rust:1-bookworm cargo run -p ftsync-core --example inspect -- /ft` → toutes les vérifications OK. Noter dans le message de commit (sans données personnelles) : présence d'index, présence de `timeAdded` sur les vidéos de playlist, forme de l'`_id` du profil principal. Si l'ordre des playlists ou la clé d'une entrée ne tient pas, corriger la règle de Task 2 avec un test avant de continuer.
+- [x] **Step 4:** `rm -rf /tmp/ft` puis `git commit -m "feat(core): add inspect example for real FreeTube data"`
 
 ---
 
@@ -262,7 +262,7 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 
 `pull` : lignes `state` de `user` avec `seq > since`, triées par `seq`, au plus `limit` ; `next` = plus grand `seq` renvoyé (ou `since` si aucune), `more` = il en reste.
 
-- [ ] **Step 1: Tests dans `store.rs`**
+- [x] **Step 1: Tests dans `store.rs`**
 
 ```rust
 #[test] fn push_then_pull_since_zero_returns_compacted_state() {}
@@ -276,10 +276,10 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 #[test] fn pull_pages_with_limit_and_more_flag() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): SQLite store with per-user last-write-wins state"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): SQLite store with per-user last-write-wins state"`
 
 ---
 
@@ -307,7 +307,7 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 
 Règles : algorithmes acceptés RS256/RS384/RS512/PS256/ES256/ES384/EdDSA uniquement (HS*, `none` → `Invalid`) ; `iss` exact, `aud` contient `audience`, `exp` obligatoire ; `kid` inconnu → un rafraîchissement du JWKS au plus toutes les 60 s, puis `Invalid`. `required_claim = (nom, valeur)` : le claim est égal à la valeur, ou est un tableau qui la contient, sinon `Forbidden`. Clé de test générée à chaque exécution (rien de secret dans le dépôt).
 
-- [ ] **Step 1: Tests (`#[cfg(test)]` dans `auth.rs`, avec `TestIdp`)**
+- [x] **Step 1: Tests (`#[cfg(test)]` dans `auth.rs`, avec `TestIdp`)**
 
 ```rust
 #[tokio::test] async fn valid_token_yields_identity() {}
@@ -318,10 +318,10 @@ Règles : algorithmes acceptés RS256/RS384/RS512/PS256/ES256/ES384/EdDSA unique
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter avec `jsonwebtoken::DecodingKey::from_jwk` et `Validation`.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): verify OIDC bearer tokens against the issuer JWKS"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter avec `jsonwebtoken::DecodingKey::from_jwk` et `Validation`.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): verify OIDC bearer tokens against the issuer JWKS"`
 
 ---
 
@@ -354,7 +354,7 @@ Validation de chaque `Change` avant le store : `doc` est un objet JSON ou `null`
 
 Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bearer`), 403 `Forbidden`, 413 corps ou lot trop gros, 429 limite de débit (IP vérifiée avant l'authentification, utilisateur après), 507 `QuotaExceeded`, 503 `Jwks`. Les appels au store passent par `spawn_blocking`. Journaux : méthode, route, statut, durée, `user_id` ; jamais le corps.
 
-- [ ] **Step 1: Tests `crates/server/tests/api.rs` (via `tower::ServiceExt::oneshot`, `Store::open_in_memory`, `Verifier::with_jwks`)**
+- [x] **Step 1: Tests `crates/server/tests/api.rs` (via `tower::ServiceExt::oneshot`, `Store::open_in_memory`, `Verifier::with_jwks`)**
 
 ```rust
 #[tokio::test] async fn healthz_and_config_are_anonymous() {}
@@ -366,10 +366,10 @@ Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bear
 #[test] fn config_from_env_defaults_and_required_vars() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter `config.rs`, `api.rs` (limite de corps via `tower_http::limit::RequestBodyLimitLayer`, débit via `governor` à clés), `main.rs` (`tracing_subscriber` JSON, `Verifier::discover`, `axum::serve` avec `into_make_service_with_connect_info`).
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): HTTP API with validation, limits and env config"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter `config.rs`, `api.rs` (limite de corps via `tower_http::limit::RequestBodyLimitLayer`, débit via `governor` à clés), `main.rs` (`tracing_subscriber` JSON, `Verifier::discover`, `axum::serve` avec `into_make_service_with_connect_info`).
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): HTTP API with validation, limits and env config"`
 
 ---
 
@@ -383,7 +383,7 @@ Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bear
 
 Scénario du test : deux appareils A et B partent du même jeu de fichiers (fixtures inline : historique, une playlist, un profil avec abonnements, réglages dont `bounds`). En parallèle : A regarde v1 (nouveau `watchProgress`) et ajoute une vidéo à la playlist ; B supprime v2 de l'historique, ajoute un abonnement et change `bounds`. Chacun : `diff(base, actuel)` → push → pull depuis son `since` → `apply_pulled` → `rebuild`. Puis un second tour de pull pour chacun.
 
-- [ ] **Step 1: Test**
+- [x] **Step 1: Test**
 
 ```rust
 #[tokio::test] async fn two_devices_converge_without_loss() {
@@ -393,13 +393,13 @@ Scénario du test : deux appareils A et B partent du même jeu de fichiers (fixt
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test --workspace` → PASS (sinon corriger dans la task fautive, avec son test).
-- [ ] **Step 3:** `Dockerfile` : étape build `rust:1-bookworm`, `cargo build --release -p ftsync-server --locked` ; étape finale `gcr.io/distroless/cc-debian12:nonroot`, binaire en `/usr/local/bin/ftsync-server`, `VOLUME /data`, `EXPOSE 8080`, `USER nonroot`.
-- [ ] **Step 4:** `docker build -t ftsync-server:dev .` puis :
+- [x] **Step 2:** `scripts/cargo.sh test --workspace` → PASS (sinon corriger dans la task fautive, avec son test).
+- [x] **Step 3:** `Dockerfile` : étape build `rust:1-bookworm`, `cargo build --release -p ftsync-server --locked` ; étape finale `gcr.io/distroless/cc-debian12:nonroot`, binaire en `/usr/local/bin/ftsync-server`, `VOLUME /data`, `EXPOSE 8080`, `USER nonroot`.
+- [x] **Step 4:** `docker build -t ftsync-server:dev .` puis :
   ```sh
   docker run -d --name ftsync-smoke -e FTSYNC_ISSUER=https://idp.thevhome.com/auth/v1 -e FTSYNC_CLIENT_ID=freetube-homesync --tmpfs /data:uid=65532 ftsync-server:dev
   docker run --rm --network container:ftsync-smoke curlimages/curl -fsS http://127.0.0.1:8080/healthz
   docker rm -f ftsync-smoke
   ```
   Attendu : `ok` (la découverte OIDC ne dépend pas du client, seulement de l'émetteur public). Vérifier aussi qu'avec `FTSYNC_ISSUER=https://invalid.example` le conteneur quitte avec un message d'erreur clair et un code non nul.
-- [ ] **Step 5:** `git commit -m "test(server): two-device convergence; build distroless image"`
+- [x] **Step 5:** `git commit -m "test(server): two-device convergence; build distroless image"`
