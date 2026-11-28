@@ -142,9 +142,9 @@ impl Store {
 
 **Interfaces — Produces:** `pub fn split(changes: Vec<Change>, max_count: usize, max_bytes: usize) -> Vec<Vec<Change>>` — ordre conservé ; un lot ne dépasse ni `max_count` changements ni `max_bytes` octets de `PushRequest` sérialisé (prévoir 1 KiB de marge pour l'enveloppe) ; un changement seul plus gros que la limite forme son propre lot (le serveur le refusera → `held`). `max_count == 0` ou `max_bytes == 0` (serveur ancien, champ absent) → valeurs par défaut de `ftsync_core::api` (`MAX_CHANGES_PER_PUSH`, 8 MiB).
 
-- [ ] **Step 1: Tests** : `respects_count`, `respects_bytes`, `oversized_change_is_alone`, `zero_limits_use_defaults`, `order_is_kept`, `empty_gives_no_batch`.
-- [ ] **Step 2–4:** RED → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): split pushes by count and bytes"`
+- [x] **Step 1: Tests** : `respects_count`, `respects_bytes`, `oversized_change_is_alone`, `zero_limits_use_defaults`, `order_is_kept`, `empty_gives_no_batch`.
+- [x] **Step 2–4:** RED → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): split pushes by count and bytes"`
 
 ---
 
