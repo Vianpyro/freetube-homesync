@@ -12,6 +12,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("quota exceeded")]
     QuotaExceeded,
+    #[error("cursor ahead of the server")]
+    CursorAhead,
 }
 
 pub struct PullPage {
@@ -236,7 +238,7 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         Self::with(conn)
     }
 
@@ -279,8 +281,17 @@ impl Store {
         Ok(outcome)
     }
 
+    /// `CursorAhead` when `since` is past the user's counter: the server lost changes.
     pub fn pull(&self, user: i64, since: i64, limit: usize) -> Result<PullPage, StoreError> {
         let conn = self.lock();
+        let current: Option<i64> = conn
+            .query_row("SELECT seq FROM counters WHERE user_id = ?1", [user], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if since > current.unwrap_or(0) {
+            return Err(StoreError::CursorAhead);
+        }
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLUMNS}, seq FROM state WHERE user_id = ?1 AND seq > ?2
              ORDER BY seq LIMIT ?3"
@@ -472,6 +483,16 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_past_the_counter_is_refused() {
+        let (s, u) = store();
+        assert!(matches!(s.pull(u, 1, 10), Err(StoreError::CursorAhead)));
+        s.push(u, &[change(1, "a", Some(json!(1)), 10, 1)], NOW, 10)
+            .unwrap();
+        assert!(s.pull(u, 1, 10).unwrap().changes.is_empty());
+        assert!(matches!(s.pull(u, 2, 10), Err(StoreError::CursorAhead)));
+    }
+
+    #[test]
     fn key_parent_and_collection_roundtrip() {
         let (s, u) = store();
         let mut c = change(1, "i", Some(json!({"x": 1})), 10, 1);
@@ -586,6 +607,12 @@ mod tests {
         let s = Store::open(&path).unwrap();
         let u = s.user("iss", "alice").unwrap();
         assert_eq!(s.pull(u, 0, 10).unwrap().changes.len(), 1);
+        // FULL: a committed push survives a power loss, so `seq` never rewinds
+        let sync: i64 = s
+            .lock()
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
         drop(s);
         for suffix in ["", "-wal", "-shm"] {
             let mut p = path.clone().into_os_string();

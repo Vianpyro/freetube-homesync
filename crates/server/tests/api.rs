@@ -134,11 +134,36 @@ async fn healthz_and_config_are_anonymous() {
     let a = app(&[]);
     let (s, v) = a.get("/healthz", None).await;
     assert_eq!((s, v), (StatusCode::OK, Value::String("ok".into())));
-    let (s, v) = a.get("/v1/config", None).await;
+    let (s, mut v) = a.get("/v1/config", None).await;
     assert_eq!(s, StatusCode::OK);
+    let epoch = v.as_object_mut().unwrap().remove("epoch").unwrap();
+    assert_ne!(epoch, json!(uuid::Uuid::nil()));
     assert_eq!(
         v,
         json!({"issuer": ISS, "client_id": AUD, "api_version": 1})
+    );
+}
+
+#[tokio::test]
+async fn every_server_start_has_a_new_epoch_shared_by_config_and_pull() {
+    let a = app(&[]);
+    let (_, config) = a.get("/v1/config", None).await;
+    let (_, page) = a.get("/v1/changes", Some(&a.token("alice"))).await;
+    assert_eq!(config["epoch"], page["epoch"]);
+    let (_, other) = app(&[]).get("/v1/config", None).await;
+    assert_ne!(config["epoch"], other["epoch"]);
+}
+
+#[tokio::test]
+async fn a_cursor_past_the_server_counter_is_409() {
+    let a = app(&[]);
+    let t = a.token("alice");
+    let (s, v) = a.get("/v1/changes?since=1", Some(&t)).await;
+    assert_eq!((s, error_code(&v)), (StatusCode::CONFLICT, "cursor_ahead"));
+    a.post(&t, push_body(vec![history("a")])).await;
+    assert_eq!(
+        a.get("/v1/changes?since=1", Some(&t)).await.0,
+        StatusCode::OK
     );
 }
 
@@ -568,6 +593,7 @@ fn errors_map_to_fixed_codes_without_echoing_anything() {
         status(StoreError::QuotaExceeded.into()),
         StatusCode::INSUFFICIENT_STORAGE
     );
+    assert_eq!(status(StoreError::CursorAhead.into()), StatusCode::CONFLICT);
     let sqlite = StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows);
     assert_eq!(status(sqlite.into()), StatusCode::INTERNAL_SERVER_ERROR);
 }

@@ -25,6 +25,7 @@ use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::auth::{AuthError, Verifier};
 use crate::config::ServerConfig;
@@ -49,6 +50,8 @@ pub struct AppState {
     pub verifier: Arc<Verifier>,
     pub cfg: Arc<ServerConfig>,
     pub limits: Arc<Limits>,
+    /// New at every process start, see `ServerInfo::epoch`.
+    pub epoch: Uuid,
 }
 
 impl AppState {
@@ -62,6 +65,7 @@ impl AppState {
             verifier,
             cfg,
             limits: Arc::new(limits),
+            epoch: Uuid::new_v4(),
         }
     }
 }
@@ -75,6 +79,7 @@ pub enum ApiError {
     Timeout,
     RateLimited,
     Quota,
+    CursorAhead,
     IdpUnavailable,
     Internal,
 }
@@ -89,6 +94,7 @@ impl ApiError {
             Self::Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout"),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Self::Quota => (StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"),
+            Self::CursorAhead => (StatusCode::CONFLICT, "cursor_ahead"),
             Self::IdpUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "idp_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -125,6 +131,7 @@ impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::QuotaExceeded => Self::Quota,
+            StoreError::CursorAhead => Self::CursorAhead,
             StoreError::Sqlite(e) => {
                 tracing::error!(error = %e, "store failure");
                 Self::Internal
@@ -305,6 +312,7 @@ async fn server_info(State(s): State<AppState>) -> Json<ServerInfo> {
         issuer: s.verifier.issuer().to_owned(),
         client_id: s.cfg.client_id.clone(),
         api_version: API_VERSION,
+        epoch: s.epoch,
     })
 }
 
@@ -372,6 +380,7 @@ async fn pull_for(
         changes: page.changes,
         next: page.next,
         more: page.more,
+        epoch: s.epoch,
     }))
 }
 

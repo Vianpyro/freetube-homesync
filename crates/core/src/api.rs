@@ -19,6 +19,10 @@ pub struct ServerInfo {
     pub issuer: String,
     pub client_id: String,
     pub api_version: u32,
+    /// Random per server process: when it changes the server may have lost state (restore,
+    /// crash), so the client resets its cursor to 0 and redoes a first-sync-style union.
+    #[serde(default)]
+    pub epoch: Uuid,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -41,4 +45,7 @@ pub struct PullResponse {
     pub changes: Vec<Change>,
     pub next: i64,
     pub more: bool,
+    /// Same as `ServerInfo::epoch`.
+    #[serde(default)]
+    pub epoch: Uuid,
 }
