@@ -25,7 +25,7 @@ pub struct EntryKey {
 
 pub type Entries = BTreeMap<EntryKey, Value>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum FileKind {
     History,
     Playlists,
