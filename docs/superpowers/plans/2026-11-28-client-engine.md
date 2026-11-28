@@ -196,7 +196,7 @@ Algorithme de `observe` (l'ordre est la décision) :
 6. Tirer depuis `cursor` en boucle tant que `more` (limite `max_pull_limit`) ; chaque changement → `pending[key] = c` (le plus récent `seq` gagne) ; sauf si sa clé vient d'être acceptée avec le même `change_id` (écho de soi-même).
 7. Seulement si tout a réussi : `base = local`, plus les entrées de l'ancienne base dont la suppression est bloquée (pour que le diff suivant les signale encore) ; les changements `held` restent dans la base (donc jamais renvoyés) ; `cursor = next`, `epoch`, `first_sync_done = true`, `allow_deletions_once = false` ; `save` unique. Toute erreur avant → rien n'est sauvegardé (le prochain diff recontient tout).
 
-- [ ] **Step 1: Tests (`tests/engine.rs`)** :
+- [x] **Step 1: Tests (`tests/engine.rs`)** :
   - `local_edit_is_pushed_and_base_advances`
   - `server_down_keeps_base_and_retries_everything_next_cycle` (Review Focus 3)
   - `emptied_playlists_are_blocked_not_pushed` et `confirm_once_lets_them_through` (Review Focus 2)
@@ -205,8 +205,8 @@ Algorithme de `observe` (l'ordre est la décision) :
   - `local_win_after_pull_drops_stale_pending` et `local_loss_after_pull_takes_superseded` (Review Focus 5)
   - `first_sync_lets_the_server_win` (serveur a une valeur plus récente et une tombstone → `pending` les contient)
   - `epoch_change_resets_cursor_and_redoes_union`
-- [ ] **Step 2–4:** RED → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): observe cycle — diff, guard, push, pull into pending"`
+- [x] **Step 2–4:** RED → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): observe cycle — diff, guard, push, pull into pending"`
 
 ---
 
