@@ -25,7 +25,7 @@ pub enum SyncError {
     CursorAhead,
     #[error("rate limited")]
     RateLimited,
-    /// Any other 4xx (400, 413, 507, ...).
+    /// Any other 4xx (400, 413, 507, ...); 408 is `Unreachable`.
     #[error("request rejected ({0})")]
     Rejected(u16),
     /// 5xx, including 503 when the identity provider is down.
@@ -62,20 +62,20 @@ pub struct HttpServer<T: TokenSource> {
 }
 
 impl<T: TokenSource> HttpServer<T> {
-    #[must_use]
-    pub fn new(base_url: &str, tokens: T) -> Self {
+    /// # Errors
+    /// `Unreachable` when the HTTP client cannot be built (TLS backend failure).
+    pub fn new(base_url: &str, tokens: T) -> Result<Self, SyncError> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
             .redirect(Policy::limited(3))
             .build()
-            // Only fails when the TLS backend cannot initialise; nothing can sync then.
-            .expect("HTTP client");
-        Self {
+            .map_err(|_| SyncError::Unreachable("cannot build HTTP client".into()))?;
+        Ok(Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
             tokens,
             http,
-        }
+        })
     }
 
     /// Sends the request built by `build(token)`; on 401 refreshes the token and retries once.
@@ -111,6 +111,7 @@ fn check(status: StatusCode) -> Result<(), SyncError> {
         200..=299 => Ok(()),
         401 => Err(SyncError::Unauthorized),
         403 => Err(SyncError::Forbidden),
+        408 => Err(SyncError::Unreachable("request timed out (408)".into())),
         409 => Err(SyncError::CursorAhead),
         429 => Err(SyncError::RateLimited),
         code @ 400..=499 => Err(SyncError::Rejected(code)),

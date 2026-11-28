@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::Stub;
 use ftsync_client::server::{HttpServer, SyncError, SyncServer, TokenSource};
 use ftsync_core::{
+    api::PushRequest,
     merge::Change,
     model::{Collection, EntryKey},
 };
@@ -51,7 +52,10 @@ const PULL: &str = r#"{"changes":[],"next":3,"more":true}"#;
 async fn setup() -> (Stub, HttpServer<Tokens>) {
     let stub = Stub::default();
     let url = stub.serve().await;
-    (stub, HttpServer::new(&format!("{url}/"), Tokens::default()))
+    (
+        stub,
+        HttpServer::new(&format!("{url}/"), Tokens::default()).unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -105,7 +109,8 @@ async fn refresh_error_is_returned_as_is() {
             fail_refresh: true,
             ..Tokens::default()
         },
-    );
+    )
+    .unwrap();
     stub.reply("/v1/changes", 401, "{}");
     assert!(matches!(server.push(&[]).await, Err(SyncError::Forbidden)));
     assert_eq!(stub.hits("/v1/changes").len(), 1);
@@ -115,7 +120,8 @@ async fn refresh_error_is_returned_as_is() {
 async fn statuses_map_to_variants() {
     let (stub, server) = setup().await;
     for (status, expect) in [
-        (409u16, "CursorAhead"),
+        (408u16, "Unreachable(\"request timed out (408)\")"),
+        (409, "CursorAhead"),
         (429, "RateLimited"),
         (403, "Forbidden"),
         (413, "Rejected(413)"),
@@ -169,10 +175,54 @@ async fn unreachable_when_server_down() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let server = HttpServer::new(&format!("http://127.0.0.1:{port}"), Tokens::default());
+    let server = HttpServer::new(&format!("http://127.0.0.1:{port}"), Tokens::default()).unwrap();
     let err = server.info().await.unwrap_err();
     assert!(
         matches!(&err, SyncError::Unreachable(m) if !m.contains("old")),
         "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn push_succeeds_after_one_refresh() {
+    let (stub, server) = setup().await;
+    stub.queue("/v1/changes", &[(401, "{}"), (200, PUSH)]);
+    assert_eq!(server.push(&[change()]).await.unwrap().seq, 7);
+    assert_eq!(server.tokens.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stub.hits("/v1/changes"),
+        vec![Some("Bearer old".into()), Some("Bearer new".into())]
+    );
+}
+
+#[tokio::test]
+async fn pull_succeeds_after_one_refresh() {
+    let (stub, server) = setup().await;
+    stub.queue("/v1/changes", &[(401, "{}"), (200, PULL)]);
+    assert_eq!(server.pull(0, 1).await.unwrap().next, 3);
+    assert_eq!(stub.hits("/v1/changes")[1], Some("Bearer new".into()));
+}
+
+#[tokio::test]
+async fn pull_sends_cursor_and_limit() {
+    let (stub, server) = setup().await;
+    stub.reply("/v1/changes", 200, PULL);
+    server.pull(7, 42).await.unwrap();
+    assert_eq!(stub.requests("/v1/changes")[0].query, "since=7&limit=42");
+}
+
+#[tokio::test]
+async fn push_sends_version_and_changes() {
+    let (stub, server) = setup().await;
+    stub.reply("/v1/changes", 200, PUSH);
+    let sent = vec![change()];
+    server.push(&sent).await.unwrap();
+    let body: PushRequest = serde_json::from_str(&stub.requests("/v1/changes")[0].body).unwrap();
+    assert_eq!(
+        body,
+        PushRequest {
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            changes: sent
+        }
     );
 }
