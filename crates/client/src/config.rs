@@ -45,9 +45,7 @@ impl Default for Config {
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text).map_err(|e| ConfigError::Invalid(e.to_string()))?;
-        if let Some(url) = &config.server_url {
-            check_server_url(url)?;
-        }
+        check_config(&config)?;
         Ok(config)
     }
 
@@ -64,17 +62,42 @@ impl Config {
     }
 }
 
+fn invalid(msg: String) -> ConfigError {
+    ConfigError::Invalid(msg)
+}
+
+fn check_config(config: &Config) -> Result<(), ConfigError> {
+    if let Some(url) = &config.server_url {
+        check_server_url(url)?;
+    }
+    if config.poll_secs == 0 {
+        return Err(invalid("poll_secs must be >= 1".into()));
+    }
+    if config.process_names.is_empty() || config.process_names.iter().any(|n| n.trim().is_empty()) {
+        return Err(invalid(
+            "process_names must be a non-empty list of non-blank names".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_server_url(url: &str) -> Result<(), ConfigError> {
-    let loopback = ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
-        url.strip_prefix(host)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-    });
-    if url.starts_with("https://") || loopback {
+    let bad = || {
+        invalid(format!(
+            "server_url = \"{url}\" must be https://host (http:// is only allowed for 127.0.0.1 and localhost, and no credentials)"
+        ))
+    };
+    let parsed = url::Url::parse(url).map_err(|_| bad())?;
+    let no_credentials = parsed.username().is_empty() && parsed.password().is_none();
+    let host_ok = match parsed.scheme() {
+        "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    };
+    if no_credentials && host_ok {
         Ok(())
     } else {
-        Err(ConfigError::Invalid(format!(
-            "server_url = \"{url}\" must start with https:// (http:// is only allowed for 127.0.0.1 and localhost)"
-        )))
+        Err(bad())
     }
 }
 
@@ -107,7 +130,11 @@ pub fn freetube_data_dir_candidates(os: Os, home: &Path, appdata: Option<&Path>)
 }
 
 pub fn client_dir() -> Result<PathBuf, ConfigError> {
-    dirs::config_dir()
+    client_dir_from(dirs::config_dir())
+}
+
+fn client_dir_from(config_dir: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
+    config_dir
         .map(|d| d.join("freetube-homesync"))
         .ok_or(ConfigError::NoConfigDir)
 }
@@ -169,6 +196,10 @@ mod tests {
             "http://127.0.0.1.evil.com",
             "http://localhostx",
             "",
+            "http://127.0.0.1:80@evil.com",
+            "http://localhost:@evil.com",
+            "https://",
+            "https://user:pw@host",
         ] {
             let e = Config::parse(&format!("server_url = \"{bad}\""))
                 .unwrap_err()
@@ -230,9 +261,33 @@ mod tests {
     }
 
     #[test]
-    fn client_dir_ends_with_app_name() {
-        if let Ok(d) = client_dir() {
-            assert!(d.ends_with("freetube-homesync"));
+    fn client_dir_appends_app_name_or_fails() {
+        assert_eq!(
+            client_dir_from(Some(PathBuf::from("/c"))).unwrap(),
+            Path::new("/c/freetube-homesync")
+        );
+        assert!(matches!(
+            client_dir_from(None),
+            Err(ConfigError::NoConfigDir)
+        ));
+    }
+
+    #[test]
+    fn poll_secs_must_be_positive() {
+        let e = Config::parse("poll_secs = 0").unwrap_err().to_string();
+        assert!(e.contains("poll_secs"), "{e}");
+        assert!(Config::parse("poll_secs = 1").is_ok());
+    }
+
+    #[test]
+    fn process_names_must_be_non_blank() {
+        for bad in [
+            "process_names = []",
+            "process_names = [\"\"]",
+            "process_names = [\"a\", \"  \"]",
+        ] {
+            let e = Config::parse(bad).unwrap_err().to_string();
+            assert!(e.contains("process_names"), "{bad}: {e}");
         }
     }
 }
