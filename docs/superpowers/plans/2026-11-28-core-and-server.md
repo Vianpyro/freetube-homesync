@@ -307,7 +307,7 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 
 Règles : algorithmes acceptés RS256/RS384/RS512/PS256/ES256/ES384/EdDSA uniquement (HS*, `none` → `Invalid`) ; `iss` exact, `aud` contient `audience`, `exp` obligatoire ; `kid` inconnu → un rafraîchissement du JWKS au plus toutes les 60 s, puis `Invalid`. `required_claim = (nom, valeur)` : le claim est égal à la valeur, ou est un tableau qui la contient, sinon `Forbidden`. Clé de test générée à chaque exécution (rien de secret dans le dépôt).
 
-- [ ] **Step 1: Tests (`#[cfg(test)]` dans `auth.rs`, avec `TestIdp`)**
+- [x] **Step 1: Tests (`#[cfg(test)]` dans `auth.rs`, avec `TestIdp`)**
 
 ```rust
 #[tokio::test] async fn valid_token_yields_identity() {}
@@ -318,10 +318,10 @@ Règles : algorithmes acceptés RS256/RS384/RS512/PS256/ES256/ES384/EdDSA unique
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter avec `jsonwebtoken::DecodingKey::from_jwk` et `Validation`.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): verify OIDC bearer tokens against the issuer JWKS"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter avec `jsonwebtoken::DecodingKey::from_jwk` et `Validation`.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): verify OIDC bearer tokens against the issuer JWKS"`
 
 ---
 
