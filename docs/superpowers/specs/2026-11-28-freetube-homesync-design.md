@@ -237,3 +237,31 @@ de Rauthy LAN (redirection loopback), comme les autres clients.
   abonnements sont modifiés ailleurs.
 - Vérifier que Rauthy accepte une redirection loopback à port variable pour un
   client public ; sinon, port fixe.
+
+## Exigences pour le client (plan 2), issues de la revue finale du plan 1
+
+Le serveur et le cœur du plan 1 imposent ces règles au client ; elles sont
+contractuelles.
+
+- **Validation avant envoi** : chaque changement passe `Change::is_valid`
+  (limites publiées dans `/v1/config`). Un changement refusé (`rejected` dans
+  la réponse) est mis de côté et signalé dans l'icône — jamais renvoyé en
+  boucle.
+- **Lots** : découper les envois par octets (`max_body_bytes`) et par nombre
+  (`max_changes_per_push`). La première synchro de Vianney (≈ 5 200 vidéos)
+  est à la limite des 8 MiB par défaut.
+- **Première synchro** : `first_sync_changes` (`changed_at = 0`, le serveur
+  gagne), puis appliquer `superseded`. Cycle normal : `changes_from_diff`.
+- **Ordre du cycle** : appliquer les changements tirés, reconstruire les
+  fichiers seulement après un pull complet (`more == false`), écrire les
+  fichiers, et seulement ensuite persister la base et le curseur. Les
+  changements en attente n'entrent jamais dans la base avant l'écriture.
+- **Curseur** : utiliser `PullResponse.next`, jamais `PushResponse.seq`. Si
+  l'`epoch` change ou si le serveur répond `409 cursor_ahead`, remettre le
+  curseur à 0 et refaire une union façon première synchro.
+- **Émetteur** : l'`issuer` de `/v1/config` peut finir par `/` ; ne pas
+  concaténer naïvement `/.well-known/…`.
+- **401** : réessayer une fois (rotation de clés côté IdP) avant de demander
+  une nouvelle connexion.
+- **Playlists protégées** : ne jamais supprimer localement une playlist
+  `protected` même si une tombstone arrive.
