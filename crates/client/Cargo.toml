@@ -16,5 +16,6 @@ ftsync-core = { path = "../core" }
 
 [dev-dependencies]
 tempfile.workspace = true
+ftsync-server = { path = "../server" }
 axum.workspace = true
 tokio = { workspace = true, features = ["net"] }

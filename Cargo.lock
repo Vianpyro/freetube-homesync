@@ -457,6 +457,7 @@ dependencies = [
  "axum",
  "dirs",
  "ftsync-core",
+ "ftsync-server",
  "reqwest",
  "serde",
  "serde_json",
