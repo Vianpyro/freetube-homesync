@@ -165,9 +165,9 @@ pub struct HttpServer<T: TokenSource> { pub base_url: String, pub tokens: T, htt
 ```
 `base_url` sans `/` final ; `push` envoie `PushRequest { client_version: env!("CARGO_PKG_VERSION"), changes }`. 401 → `tokens.refresh()` puis un seul nouvel essai, puis `Unauthorized`. 409 `cursor_ahead` → `CursorAhead` ; 429 → `RateLimited` ; erreurs réseau → `Unreachable`. reqwest : `connect_timeout` 5 s, `timeout` 60 s.
 
-- [ ] **Step 1: Tests (`tests/http.rs`, stub axum local)** : `info_push_pull_roundtrip`, `unauthorized_refreshes_once_then_fails` (compte des appels refresh = 1), `cursor_ahead_maps_to_variant`, `rate_limited_maps_to_variant`, `unreachable_when_server_down`.
-- [ ] **Step 2–4:** RED → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): HTTP sync server client with one-shot token refresh"`
+- [x] **Step 1: Tests (`tests/http.rs`, stub axum local)** : `info_push_pull_roundtrip`, `unauthorized_refreshes_once_then_fails` (compte des appels refresh = 1), `cursor_ahead_maps_to_variant`, `rate_limited_maps_to_variant`, `unreachable_when_server_down`.
+- [x] **Step 2–4:** RED → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): HTTP sync server client with one-shot token refresh"`
 
 ---
 
