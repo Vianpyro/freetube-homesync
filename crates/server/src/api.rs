@@ -16,8 +16,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use ftsync_core::api::{API_VERSION, PullResponse, PushRequest, PushResponse, ServerInfo};
-use ftsync_core::{Change, Collection};
+use ftsync_core::Change;
+use ftsync_core::api::{
+    API_VERSION, MAX_CHANGES_PER_PUSH, MAX_PULL_LIMIT, PullResponse, PushRequest, PushResponse,
+    ServerInfo,
+};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
@@ -27,11 +30,7 @@ use crate::auth::{AuthError, Verifier};
 use crate::config::ServerConfig;
 use crate::store::{Store, StoreError};
 
-const MAX_CHANGES_PER_PUSH: usize = 5_000;
-const MAX_DOC_BYTES: usize = 65_536;
-const MAX_KEY_CHARS: usize = 256;
-const DEFAULT_PULL_LIMIT: i64 = 1_000;
-const MAX_PULL_LIMIT: i64 = 5_000;
+const DEFAULT_PULL_LIMIT: usize = 1_000;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Keyed limiters; `main` prunes them periodically.
@@ -249,39 +248,11 @@ fn limit_user(s: &AppState, user: i64) -> Result<(), ApiError> {
 
 // ---- validation ----
 
-fn valid_key_part(s: &str) -> bool {
-    (1..=MAX_KEY_CHARS).contains(&s.chars().count())
-}
-
-fn takes_parent(c: Collection) -> bool {
-    matches!(c, Collection::PlaylistItems | Collection::Subscriptions)
-}
-
-fn valid_doc(doc: &Option<serde_json::Value>) -> bool {
-    match doc {
-        None => true,
-        Some(d) => d.is_object() && serde_json::to_vec(d).is_ok_and(|v| v.len() <= MAX_DOC_BYTES),
-    }
-}
-
-fn valid_change(c: &Change) -> bool {
-    let key = &c.key;
-    let parent_ok = match &key.parent {
-        Some(p) => takes_parent(key.collection) && valid_key_part(p),
-        None => !takes_parent(key.collection),
-    };
-    parent_ok && valid_key_part(&key.id) && valid_doc(&c.doc)
-}
-
 fn validate_push(req: &PushRequest) -> Result<(), ApiError> {
     if req.changes.len() > MAX_CHANGES_PER_PUSH {
         return Err(ApiError::TooLarge);
     }
-    if req.changes.iter().all(valid_change) {
-        Ok(())
-    } else {
-        Err(ApiError::Invalid)
-    }
+    Ok(())
 }
 
 fn is_length_limit(e: &axum::Error) -> bool {
@@ -314,7 +285,7 @@ fn parse_push(body: &[u8]) -> Result<PushRequest, ApiError> {
 #[derive(Deserialize)]
 struct PullQuery {
     since: Option<i64>,
-    limit: Option<i64>,
+    limit: Option<usize>,
 }
 
 fn page_params(q: Result<Query<PullQuery>, QueryRejection>) -> Result<(i64, usize), ApiError> {
@@ -324,10 +295,7 @@ fn page_params(q: Result<Query<PullQuery>, QueryRejection>) -> Result<(i64, usiz
     if since < 0 || !(1..=MAX_PULL_LIMIT).contains(&limit) {
         return Err(ApiError::Invalid);
     }
-    Ok((
-        since,
-        usize::try_from(limit).map_err(|_| ApiError::Invalid)?,
-    ))
+    Ok((since, limit))
 }
 
 // ---- handlers ----
@@ -366,12 +334,17 @@ async fn push(State(s): State<AppState>, req: Request) -> Response {
 async fn push_for(s: &AppState, user: i64, body: Body) -> Result<Json<PushResponse>, ApiError> {
     limit_user(s, user)?;
     let bytes = read_body(body, s.cfg.max_body_bytes).await?;
-    let changes = parse_push(&bytes)?.changes;
+    // One bad entry must not block the user's whole sync: apply the rest, name the refused.
+    let (changes, rejected): (Vec<_>, Vec<_>) = parse_push(&bytes)?
+        .changes
+        .into_iter()
+        .partition(Change::is_valid);
     let (store, quota, now) = (s.store.clone(), s.cfg.quota_entries, now_ms());
     let out = blocking(move || store.push(user, &changes, now, quota)).await?;
     Ok(Json(PushResponse {
         seq: out.seq,
         superseded: out.superseded,
+        rejected: rejected.iter().map(|c| c.id).collect(),
     }))
 }
 

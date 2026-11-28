@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::api::{MAX_DOC_BYTES, MAX_KEY_CHARS};
 use crate::model::{Collection, Entries, EntryKey};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -22,10 +23,42 @@ pub struct Versioned {
     pub device_id: Uuid,
 }
 
+fn valid_key_part(s: &str) -> bool {
+    (1..=MAX_KEY_CHARS).contains(&s.chars().count())
+}
+
+fn takes_parent(c: Collection) -> bool {
+    matches!(c, Collection::PlaylistItems | Collection::Subscriptions)
+}
+
+fn valid_key(key: &EntryKey) -> bool {
+    let parent_ok = match &key.parent {
+        Some(p) => takes_parent(key.collection) && valid_key_part(p),
+        None => !takes_parent(key.collection),
+    };
+    parent_ok && valid_key_part(&key.id)
+}
+
+/// `None` is a deletion; a `Some(null)` doc would serialize as one, so it is refused.
+fn valid_doc(doc: Option<&Value>) -> bool {
+    match doc {
+        None => true,
+        Some(Value::Null) => false,
+        Some(d) => serde_json::to_vec(d).is_ok_and(|v| v.len() <= MAX_DOC_BYTES),
+    }
+}
+
 impl Change {
     /// Last-write-wins: later `changed_at` wins, `device_id` breaks ties.
     pub fn beats(&self, current: &Versioned) -> bool {
         (self.changed_at, self.device_id) > (current.changed_at, current.device_id)
+    }
+
+    /// What the server accepts: key `id` (and `parent`, present exactly for child collections)
+    /// of 1..=`MAX_KEY_CHARS` chars, and a doc that is `None` or any non-null JSON value of at
+    /// most `MAX_DOC_BYTES` serialized.
+    pub fn is_valid(&self) -> bool {
+        valid_key(&self.key) && valid_doc(self.doc.as_ref())
     }
 }
 
@@ -190,6 +223,54 @@ mod tests {
             serde_json::to_string(&c).unwrap(),
             r#"{"id":"00000000-0000-0000-0000-000000000001","key":{"collection":"playlist_items","parent":"p1","id":"i1"},"doc":null,"changed_at":1764300000000,"device_id":"00000000-0000-0000-0000-000000000002"}"#
         );
+    }
+
+    fn keyed(c: Collection, parent: Option<&str>, id: &str, doc: Option<Value>) -> Change {
+        Change {
+            key: EntryKey {
+                collection: c,
+                parent: parent.map(str::to_owned),
+                id: id.into(),
+            },
+            ..change(doc, 1, 1)
+        }
+    }
+
+    #[test]
+    fn is_valid_checks_key_parts_parent_and_doc() {
+        let max = "x".repeat(MAX_KEY_CHARS);
+        let over = "x".repeat(MAX_KEY_CHARS + 1);
+        // a doc of exactly MAX_DOC_BYTES once serialized: the two quotes count
+        let fits = json!("x".repeat(MAX_DOC_BYTES - 2));
+        let too_big = json!("x".repeat(MAX_DOC_BYTES - 1));
+        let h = Collection::History;
+        let (pi, subs) = (Collection::PlaylistItems, Collection::Subscriptions);
+        for ok in [
+            keyed(h, None, &max, Some(json!({}))),
+            keyed(h, None, "é", None),
+            keyed(h, None, "i", Some(json!([1]))),
+            keyed(h, None, "i", Some(json!("s"))),
+            keyed(h, None, "i", Some(json!(3))),
+            keyed(h, None, "i", Some(json!(false))),
+            keyed(h, None, "i", Some(fits)),
+            keyed(pi, Some("p"), "i", None),
+            keyed(subs, Some(&max), "i", None),
+        ] {
+            assert!(ok.is_valid(), "{ok:?}");
+        }
+        for bad in [
+            keyed(h, None, "", None),
+            keyed(h, None, &over, None),
+            keyed(h, Some("p"), "i", None),
+            keyed(pi, None, "i", None),
+            keyed(subs, None, "i", None),
+            keyed(pi, Some(""), "i", None),
+            keyed(pi, Some(&over), "i", None),
+            keyed(h, None, "i", Some(Value::Null)),
+            keyed(h, None, "i", Some(too_big)),
+        ] {
+            assert!(!bad.is_valid(), "{:?}", bad.key);
+        }
     }
 
     #[test]

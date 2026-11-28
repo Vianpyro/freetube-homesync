@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::model::{Collection, Entries, EntryKey, FileKind, LOCAL_ONLY_SETTINGS};
 use crate::nedb::Datafile;
@@ -14,15 +15,25 @@ fn doc_id(doc: &Value) -> &str {
     str_field(doc, "_id").unwrap_or_default()
 }
 
+/// A string id field; an empty one counts as missing.
+fn id_field<'a>(doc: &'a Value, field: &str) -> Option<&'a str> {
+    str_field(doc, field).filter(|s| !s.is_empty())
+}
+
+/// Fallback key of an item without a usable id: bounded and stable across devices.
+fn json_key(item: &Value) -> String {
+    format!("json:{:x}", Sha256::digest(item.to_string()))
+}
+
 fn playlist_item_id(item: &Value) -> String {
-    str_field(item, "playlistItemId")
+    id_field(item, "playlistItemId")
         .map(str::to_owned)
-        .or_else(|| str_field(item, "videoId").map(|v| format!("video:{v}")))
-        .unwrap_or_else(|| format!("json:{item}"))
+        .or_else(|| id_field(item, "videoId").map(|v| format!("video:{v}")))
+        .unwrap_or_else(|| json_key(item))
 }
 
 fn subscription_id(sub: &Value) -> String {
-    str_field(sub, "id").map_or_else(|| format!("json:{sub}"), str::to_owned)
+    id_field(sub, "id").map_or_else(|| json_key(sub), str::to_owned)
 }
 
 fn key(collection: Collection, parent: Option<&str>, id: String) -> EntryKey {
@@ -54,6 +65,8 @@ fn split_children(
     let mut seen = HashSet::new();
     let keyed = items
         .into_iter()
+        // A null element carries no data; dropping it keeps every key derivable.
+        .filter(|item| !item.is_null())
         .map(|item| {
             let base = child_id(&item);
             let mut id = base.clone();
@@ -76,7 +89,7 @@ pub fn extract(kind: FileKind, d: &Datafile) -> Entries {
             FileKind::History => {
                 // The first doc (by `_id`) of a video owns the `videoId` key; duplicates
                 // and docs without `videoId` are keyed by `_id` so none is lost.
-                let id = match str_field(doc, "videoId") {
+                let id = match id_field(doc, "videoId") {
                     Some(v) if videos.insert(v) => v.to_owned(),
                     _ => format!("_id:{}", doc_id(doc)),
                 };
@@ -223,7 +236,7 @@ fn set_id(doc: &mut Value, id: &str) {
 fn rebuild_history(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Value> {
     let mut local_ids: HashMap<&str, &str> = HashMap::new();
     for p in previous.docs.values() {
-        if let Some(v) = str_field(p, "videoId") {
+        if let Some(v) = id_field(p, "videoId") {
             local_ids.entry(v).or_insert_with(|| doc_id(p));
         }
     }
@@ -611,6 +624,76 @@ mod tests {
         let e = extract(FileKind::History, &d);
         assert_eq!(e.keys().next().unwrap().id, "_id:x");
         assert_eq!(rebuild(FileKind::History, &e, &d), d);
+    }
+
+    fn edge_files() -> Vec<(FileKind, Datafile)> {
+        let long = "q".repeat(300);
+        vec![
+            (
+                FileKind::SearchHistory,
+                df(&[json!({"_id": long, "lastUpdatedAt": 1})]),
+            ),
+            (
+                FileKind::History,
+                df(&[json!({"_id":"h","videoId":"","title":"t"})]),
+            ),
+            (
+                FileKind::Playlists,
+                df(&[json!({"_id":"p","videos":[
+                    "just a string", null, {"videoId":"","playlistItemId":"","title":"x"},
+                    {"title": "t".repeat(3000)}]})]),
+            ),
+            (
+                FileKind::Profiles,
+                df(&[json!({"_id":"P","subscriptions":[
+                    {"id":"","name":"n".repeat(3000)}, 7, null]})]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_entry_extracted_from_edge_data_is_a_valid_change() {
+        for (kind, d) in edge_files() {
+            let e = extract(kind, &d);
+            for (k, doc) in &e {
+                let c = crate::merge::Change {
+                    id: uuid::Uuid::from_u128(1),
+                    key: k.clone(),
+                    doc: Some(doc.clone()),
+                    changed_at: 0,
+                    device_id: uuid::Uuid::from_u128(2),
+                };
+                assert!(c.is_valid(), "{kind:?} {k:?}");
+            }
+            assert_eq!(extract(kind, &rebuild(kind, &e, &d)), e, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn empty_ids_count_as_missing_and_fallback_keys_are_hashes() {
+        let ids: Vec<_> = edge_files()
+            .into_iter()
+            .flat_map(|(kind, d)| extract(kind, &d).into_keys())
+            .map(|k| k.id)
+            .collect();
+        assert!(ids.contains(&"_id:h".to_owned()), "{ids:?}");
+        let hashes: Vec<_> = ids.iter().filter(|id| id.starts_with("json:")).collect();
+        // 3 playlist items and 2 subscriptions: the nulls are dropped
+        assert_eq!(hashes.len(), 5, "{ids:?}");
+        assert_eq!(ids.len(), 1 + 1 + 1 + 3 + 1 + 2, "{ids:?}");
+        for h in hashes {
+            let hex = &h["json:".len()..];
+            assert_eq!(hex.len(), 64, "{h}");
+            assert!(
+                hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{h}"
+            );
+        }
+        // same item, same key on every device
+        assert_eq!(
+            json_key(&json!({"a": 1})),
+            "json:015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        );
     }
 
     #[test]

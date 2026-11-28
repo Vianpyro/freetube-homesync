@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::merge::Change;
 
 pub const API_VERSION: u32 = 1;
+
+/// Longest `EntryKey::id` or `parent` the server accepts, in chars.
+pub const MAX_KEY_CHARS: usize = 2048;
+/// Largest serialized `Change::doc` the server accepts, in bytes.
+pub const MAX_DOC_BYTES: usize = 65_536;
+/// More changes than this in one push is refused as a whole (413).
+pub const MAX_CHANGES_PER_PUSH: usize = 5_000;
+/// Largest `limit` a pull may ask for.
+pub const MAX_PULL_LIMIT: usize = 5_000;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct ServerInfo {
@@ -21,6 +31,9 @@ pub struct PushRequest {
 pub struct PushResponse {
     pub seq: i64,
     pub superseded: Vec<Change>,
+    /// Ids of the changes refused by `Change::is_valid`; every other change was applied.
+    #[serde(default)]
+    pub rejected: Vec<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

@@ -256,28 +256,47 @@ async fn pull_query_is_validated() {
 }
 
 #[tokio::test]
-async fn invalid_change_is_400() {
+async fn invalid_changes_are_rejected_one_by_one_and_the_rest_applied() {
     let a = app(&[]);
     let t = a.token("alice");
-    let long = "x".repeat(257);
+    let long = "x".repeat(2049);
     let big = json!({"k": "x".repeat(65_536)});
     let cases = vec![
         change("playlist_items", None, "i", json!({})),
         change("subscriptions", None, "i", json!({})),
         change("history", Some("p"), "i", json!({})),
-        change("history", None, "i", json!([1])),
-        change("history", None, "i", json!("s")),
         change("history", None, "", json!({})),
         change("history", None, &long, json!({})),
         change("playlist_items", Some(""), "i", json!({})),
         change("playlist_items", Some(&long), "i", json!({})),
         change("history", None, "i", big),
     ];
-    for c in cases {
-        let (s, v) = a.post(&t, push_body(vec![c.clone()])).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{c}");
-        assert_eq!(error_code(&v), "invalid_request");
+    for (n, bad) in cases.into_iter().enumerate() {
+        let (s, v) = a
+            .post(&t, push_body(vec![history(&format!("ok{n}")), bad.clone()]))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{bad}");
+        assert_eq!(v["rejected"], json!([bad["id"]]), "{bad}");
+        assert_eq!(v["seq"], n + 1, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn a_rejected_change_id_is_not_remembered_as_seen() {
+    let a = app(&[]);
+    let t = a.token("alice");
+    let mut c = change("history", None, "", json!({}));
+    let (_, v) = a.post(&t, push_body(vec![c.clone()])).await;
+    assert_eq!(
+        (v["seq"].as_i64(), v["rejected"].as_array().map(Vec::len)),
+        (Some(0), Some(1))
+    );
+    c["key"]["id"] = json!("fixed");
+    let (_, v) = a.post(&t, push_body(vec![c])).await;
+    assert_eq!(
+        (v["seq"].as_i64(), v["rejected"].clone()),
+        (Some(1), json!([]))
+    );
 }
 
 #[tokio::test]
@@ -285,14 +304,21 @@ async fn valid_boundaries_are_accepted() {
     let a = app(&[]);
     let t = a.token("alice");
     let ok = vec![
-        change("history", None, &"x".repeat(256), json!({})),
+        change("history", None, &"x".repeat(2048), json!({})),
+        change("search_history", None, &"q".repeat(300), json!({})),
         change("history", None, "é", json!(null)),
         change("playlist_items", Some("p"), "i", json!({})),
-        change("subscriptions", Some(&"p".repeat(256)), "i", json!({})),
+        change("playlist_items", Some("p"), "s", json!("a bare string")),
+        change("playlist_items", Some("p"), "a", json!([1])),
+        change("subscriptions", Some(&"p".repeat(2048)), "i", json!(7)),
         change("history", None, "big", json!({"k": "x".repeat(65_000)})),
     ];
-    let (s, _) = a.post(&t, push_body(ok)).await;
+    let (s, v) = a.post(&t, push_body(ok)).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        (v["seq"].as_i64(), v["rejected"].clone()),
+        (Some(8), json!([]))
+    );
 }
 
 #[tokio::test]
