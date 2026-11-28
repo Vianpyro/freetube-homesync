@@ -76,35 +76,21 @@ impl AppState {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ApiError {
-    Invalid,
-    Unauthorized,
-    Forbidden,
-    TooLarge,
-    Timeout,
-    RateLimited,
-    Quota,
-    CursorAhead,
-    IdpUnavailable,
-    Internal,
-}
+/// A refusal: its HTTP status and the fixed code of its JSON body.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct ApiError(StatusCode, &'static str);
 
 impl ApiError {
-    fn parts(&self) -> (StatusCode, &'static str) {
-        match self {
-            Self::Invalid => (StatusCode::BAD_REQUEST, "invalid_request"),
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
-            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
-            Self::Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout"),
-            Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            Self::Quota => (StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"),
-            Self::CursorAhead => (StatusCode::CONFLICT, "cursor_ahead"),
-            Self::IdpUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "idp_unavailable"),
-            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-        }
-    }
+    pub const INVALID: Self = Self(StatusCode::BAD_REQUEST, "invalid_request");
+    pub const UNAUTHORIZED: Self = Self(StatusCode::UNAUTHORIZED, "unauthorized");
+    pub const FORBIDDEN: Self = Self(StatusCode::FORBIDDEN, "forbidden");
+    pub const TOO_LARGE: Self = Self(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    pub const TIMEOUT: Self = Self(StatusCode::REQUEST_TIMEOUT, "timeout");
+    pub const RATE_LIMITED: Self = Self(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    pub const QUOTA: Self = Self(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded");
+    pub const CURSOR_AHEAD: Self = Self(StatusCode::CONFLICT, "cursor_ahead");
+    pub const IDP_UNAVAILABLE: Self = Self(StatusCode::SERVICE_UNAVAILABLE, "idp_unavailable");
+    pub const INTERNAL: Self = Self(StatusCode::INTERNAL_SERVER_ERROR, "internal");
 }
 
 fn json_error(status: StatusCode, code: &str) -> Response {
@@ -113,9 +99,8 @@ fn json_error(status: StatusCode, code: &str) -> Response {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code) = self.parts();
-        let mut resp = json_error(status, code);
-        if self == Self::Unauthorized {
+        let mut resp = json_error(self.0, self.1);
+        if self == Self::UNAUTHORIZED {
             resp.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
@@ -126,9 +111,9 @@ impl IntoResponse for ApiError {
 impl From<AuthError> for ApiError {
     fn from(e: AuthError) -> Self {
         match e {
-            AuthError::Invalid => Self::Unauthorized,
-            AuthError::Forbidden => Self::Forbidden,
-            AuthError::Jwks => Self::IdpUnavailable,
+            AuthError::Invalid => Self::UNAUTHORIZED,
+            AuthError::Forbidden => Self::FORBIDDEN,
+            AuthError::Jwks => Self::IDP_UNAVAILABLE,
         }
     }
 }
@@ -136,11 +121,11 @@ impl From<AuthError> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
-            StoreError::QuotaExceeded => Self::Quota,
-            StoreError::CursorAhead => Self::CursorAhead,
+            StoreError::QuotaExceeded => Self::QUOTA,
+            StoreError::CursorAhead => Self::CURSOR_AHEAD,
             StoreError::Sqlite(e) => {
                 tracing::error!(error = %e, "store failure");
-                Self::Internal
+                Self::INTERNAL
             }
         }
     }
@@ -154,7 +139,7 @@ async fn blocking<T: Send + 'static>(
         Ok(result) => Ok(result?),
         Err(_) => {
             tracing::error!("store task failed");
-            Err(ApiError::Internal)
+            Err(ApiError::INTERNAL)
         }
     }
 }
@@ -207,7 +192,7 @@ fn bucket(ip: IpAddr) -> IpAddr {
 async fn ip_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let ip = client_ip(&req, s.cfg.real_ip_header.as_deref());
     if s.limits.ip.check_key(&ip).is_err() {
-        return ApiError::RateLimited.into_response();
+        return ApiError::RATE_LIMITED.into_response();
     }
     next.run(req).await
 }
@@ -246,7 +231,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Verifies the token and resolves the user.
 async fn identify(s: &AppState, headers: &HeaderMap) -> Result<i64, ApiError> {
-    let token = bearer(headers).ok_or(ApiError::Unauthorized)?;
+    let token = bearer(headers).ok_or(ApiError::UNAUTHORIZED)?;
     let identity = s.verifier.verify(token).await?;
     let store = s.store.clone();
     let user = blocking(move || store.user(&identity.iss, &identity.sub)).await?;
@@ -257,14 +242,14 @@ fn limit_user(s: &AppState, user: i64) -> Result<(), ApiError> {
     s.limits
         .user
         .check_key(&user)
-        .map_err(|_| ApiError::RateLimited)
+        .map_err(|_| ApiError::RATE_LIMITED)
 }
 
 // ---- validation ----
 
 fn validate_push(req: &PushRequest) -> Result<(), ApiError> {
     if req.changes.len() > MAX_CHANGES_PER_PUSH {
-        return Err(ApiError::TooLarge);
+        return Err(ApiError::TOO_LARGE);
     }
     Ok(())
 }
@@ -284,14 +269,14 @@ fn is_length_limit(e: &axum::Error) -> bool {
 async fn read_body(body: Body, max: usize) -> Result<Bytes, ApiError> {
     let read = tokio::time::timeout(BODY_TIMEOUT, to_bytes(body, max));
     match read.await {
-        Err(_) => Err(ApiError::Timeout),
-        Ok(Err(e)) if is_length_limit(&e) => Err(ApiError::TooLarge),
-        Ok(r) => r.map_err(|_| ApiError::Invalid),
+        Err(_) => Err(ApiError::TIMEOUT),
+        Ok(Err(e)) if is_length_limit(&e) => Err(ApiError::TOO_LARGE),
+        Ok(r) => r.map_err(|_| ApiError::INVALID),
     }
 }
 
 fn parse_push(body: &[u8]) -> Result<PushRequest, ApiError> {
-    let req: PushRequest = serde_json::from_slice(body).map_err(|_| ApiError::Invalid)?;
+    let req: PushRequest = serde_json::from_slice(body).map_err(|_| ApiError::INVALID)?;
     validate_push(&req)?;
     Ok(req)
 }
@@ -303,11 +288,11 @@ struct PullQuery {
 }
 
 fn page_params(q: Result<Query<PullQuery>, QueryRejection>) -> Result<(i64, usize), ApiError> {
-    let Query(q) = q.map_err(|_| ApiError::Invalid)?;
+    let Query(q) = q.map_err(|_| ApiError::INVALID)?;
     let since = q.since.unwrap_or(0);
     let limit = q.limit.unwrap_or(DEFAULT_PULL_LIMIT);
     if since < 0 || !(1..=MAX_PULL_LIMIT).contains(&limit) {
-        return Err(ApiError::Invalid);
+        return Err(ApiError::INVALID);
     }
     Ok((since, limit))
 }
@@ -354,7 +339,7 @@ async fn push(State(s): State<AppState>, req: Request) -> Response {
 async fn push_for(s: &AppState, user: i64, body: Body) -> Result<Json<PushResponse>, ApiError> {
     limit_user(s, user)?;
     let Ok(Ok(_slot)) = tokio::time::timeout(PUSH_WAIT, s.push_slots.acquire()).await else {
-        return Err(ApiError::RateLimited);
+        return Err(ApiError::RATE_LIMITED);
     };
     let bytes = read_body(body, s.cfg.max_body_bytes).await?;
     // One bad entry must not block the user's whole sync: apply the rest, name the refused.
@@ -406,6 +391,6 @@ mod tests {
     #[tokio::test]
     async fn a_panicking_store_task_is_an_internal_error() {
         let r = blocking::<()>(|| panic!("boom")).await;
-        assert_eq!(r, Err(ApiError::Internal));
+        assert_eq!(r, Err(ApiError::INTERNAL));
     }
 }
