@@ -354,7 +354,7 @@ Validation de chaque `Change` avant le store : `doc` est un objet JSON ou `null`
 
 Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bearer`), 403 `Forbidden`, 413 corps ou lot trop gros, 429 limite de débit (IP vérifiée avant l'authentification, utilisateur après), 507 `QuotaExceeded`, 503 `Jwks`. Les appels au store passent par `spawn_blocking`. Journaux : méthode, route, statut, durée, `user_id` ; jamais le corps.
 
-- [ ] **Step 1: Tests `crates/server/tests/api.rs` (via `tower::ServiceExt::oneshot`, `Store::open_in_memory`, `Verifier::with_jwks`)**
+- [x] **Step 1: Tests `crates/server/tests/api.rs` (via `tower::ServiceExt::oneshot`, `Store::open_in_memory`, `Verifier::with_jwks`)**
 
 ```rust
 #[tokio::test] async fn healthz_and_config_are_anonymous() {}
@@ -366,10 +366,10 @@ Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bear
 #[test] fn config_from_env_defaults_and_required_vars() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter `config.rs`, `api.rs` (limite de corps via `tower_http::limit::RequestBodyLimitLayer`, débit via `governor` à clés), `main.rs` (`tracing_subscriber` JSON, `Verifier::discover`, `axum::serve` avec `into_make_service_with_connect_info`).
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): HTTP API with validation, limits and env config"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter `config.rs`, `api.rs` (limite de corps via `tower_http::limit::RequestBodyLimitLayer`, débit via `governor` à clés), `main.rs` (`tracing_subscriber` JSON, `Verifier::discover`, `axum::serve` avec `into_make_service_with_connect_info`).
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): HTTP API with validation, limits and env config"`
 
 ---
 
