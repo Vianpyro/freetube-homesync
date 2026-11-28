@@ -12,10 +12,15 @@ uuid.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+axum.workspace = true
+governor.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"
+tower.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 rand = "0.8"
 rsa = "0.9"

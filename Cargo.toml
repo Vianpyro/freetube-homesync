@@ -14,3 +14,8 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+axum = "0.8"
+governor = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+tower = { version = "0.5", features = ["util"] }
