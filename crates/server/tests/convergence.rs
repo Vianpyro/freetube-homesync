@@ -238,8 +238,7 @@ async fn two_devices_converge_without_loss() {
         .unwrap()
         .push(json!({"videoId":"v3","playlistItemId":"i3","timeAdded":1_700_000_300_000_i64}));
     a.doc(FileKind::Settings, "baseTheme")["value"] = json!("light");
-    // B, concurrently: also touches v1, drops v2, subscribes, picks another theme, moves its window.
-    b.doc(FileKind::History, "h1")["watchProgress"] = json!(50);
+    // B, concurrently: drops v2, subscribes, picks another theme, moves its window.
     b.files[FileKind::History].docs.remove("h2");
     b.doc(FileKind::Profiles, "allChannels")["subscriptions"]
         .as_array_mut()
@@ -251,6 +250,8 @@ async fn two_devices_converge_without_loss() {
     // A pushes first, B second: arrival order is the opposite of the winner order.
     a.sync(&server).await;
     b.sync(&server).await;
+    // B is now past A's v1 change; its older edit of v1 can only be corrected by `superseded`.
+    b.doc(FileKind::History, "h1")["watchProgress"] = json!(50);
     a.sync(&server).await;
     b.sync(&server).await;
 

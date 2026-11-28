@@ -1,5 +1,8 @@
 #![allow(dead_code)] // shared by several integration-test crates, each uses a subset
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
@@ -8,6 +11,8 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey as _;
 use rsa::traits::PublicKeyParts;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 pub const KID: &str = "test-key";
 
@@ -78,12 +83,6 @@ impl TestIdp {
         jsonwebtoken::encode(&header, &claims, &self.key).expect("sign test token")
     }
 }
-
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 /// Tiny HTTP stub: serves the discovery document and a JWKS, counting JWKS fetches.
 pub struct Stub {

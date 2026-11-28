@@ -114,7 +114,7 @@ impl Verifier {
         if !same_issuer(&doc.issuer, &cfg.issuer) {
             // mix-up protection
             return Err(format!(
-                "discovery document issuer {} does not match the configured one",
+                "discovery document issuer {:?} does not match the configured one",
                 doc.issuer
             ));
         }
