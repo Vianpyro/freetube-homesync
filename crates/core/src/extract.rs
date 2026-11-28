@@ -160,15 +160,35 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
                     local_ids.entry(v).or_insert(&p["_id"]);
                 }
             }
+            // `_id`s kept by entries that do not adopt a local one: an adopter must not take them.
+            let kept: HashSet<&str> = own()
+                .filter(|(k, _)| !local_ids.contains_key(k.id.as_str()))
+                .map(|(_, d)| doc_id(d))
+                .collect();
             for (k, doc) in own() {
                 let mut doc = doc.clone();
                 // Only the entry that owns the `videoId` key adopts the local `_id`;
                 // duplicates (keyed by `_id`) keep theirs.
-                let local = local_ids.get(k.id.as_str());
+                let local = local_ids
+                    .get(k.id.as_str())
+                    .filter(|id| id.as_str().is_none_or(|s| !kept.contains(s)));
                 if let (Some(id), Some(obj)) = (local, doc.as_object_mut()) {
                     obj.insert("_id".into(), (*id).clone());
                 }
-                docs.insert(doc_id(&doc).to_owned(), doc);
+                // Last line of defence: never overwrite another doc, rename instead.
+                let base = doc_id(&doc).to_owned();
+                let mut id = base.clone();
+                let mut n = 2;
+                while docs.contains_key(&id) {
+                    id = format!("{base}#{n}");
+                    n += 1;
+                }
+                if id != base
+                    && let Some(obj) = doc.as_object_mut()
+                {
+                    obj.insert("_id".into(), Value::String(id.clone()));
+                }
+                docs.insert(id, doc);
             }
         }
         FileKind::Playlists => rebuild_parents(
@@ -328,6 +348,24 @@ mod tests {
             // Fixtures are in canonical order, so the datafile itself is identical too.
             assert_eq!(rebuild(k, &e, &d).docs, d.docs, "{k:?}");
         }
+    }
+
+    #[test]
+    fn history_adoption_never_collides_with_a_kept_duplicate_id() {
+        let previous = df(&[json!({"_id":"Y","videoId":"v"})]);
+        let mut e = Entries::new();
+        e.insert(
+            key(Collection::History, None, "v"),
+            json!({"_id":"R","videoId":"v","n":1}),
+        );
+        e.insert(
+            key(Collection::History, None, "_id:Y"),
+            json!({"_id":"Y","videoId":"v","n":2}),
+        );
+        let out = rebuild(FileKind::History, &e, &previous);
+        assert_eq!(out.docs.len(), 2);
+        assert_eq!(out.docs["R"]["n"], 1);
+        assert_eq!(out.docs["Y"]["n"], 2);
     }
 
     #[test]
