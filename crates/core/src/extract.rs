@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -11,11 +12,6 @@ fn str_field<'a>(doc: &'a Value, field: &str) -> Option<&'a str> {
 
 fn doc_id(doc: &Value) -> &str {
     str_field(doc, "_id").unwrap_or_default()
-}
-
-/// Key of a history doc; docs without `videoId` fall back to their `_id`.
-fn history_id(doc: &Value) -> String {
-    str_field(doc, "videoId").map_or_else(|| format!("_id:{}", doc_id(doc)), str::to_owned)
 }
 
 fn playlist_item_id(item: &Value) -> String {
@@ -37,22 +33,54 @@ fn key(collection: Collection, parent: Option<&str>, id: String) -> EntryKey {
     }
 }
 
-/// Splits a parent doc into (doc without `children`, child items).
-fn split_children(doc: &Value, children: &str) -> (Value, Vec<Value>) {
+type Children = Vec<(String, Value)>;
+
+/// Splits a parent doc into (doc without `children`, keyed child items).
+/// A non-array `children` value stays in the meta doc untouched. Ids that repeat
+/// within the parent get `#2`, `#3`, ... in array order so no item is lost.
+fn split_children(
+    doc: &Value,
+    children: &str,
+    child_id: fn(&Value) -> String,
+) -> (Value, Children) {
     let mut meta = doc.clone();
-    let items = match meta.as_object_mut().and_then(|m| m.remove(children)) {
-        Some(Value::Array(a)) => a,
+    let items = match meta.get(children) {
+        Some(Value::Array(_)) => match meta.as_object_mut().and_then(|m| m.remove(children)) {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        },
         _ => Vec::new(),
     };
-    (meta, items)
+    let mut seen = HashSet::new();
+    let keyed = items
+        .into_iter()
+        .map(|item| {
+            let base = child_id(&item);
+            let mut id = base.clone();
+            let mut n = 2;
+            while !seen.insert(id.clone()) {
+                id = format!("{base}#{n}");
+                n += 1;
+            }
+            (id, item)
+        })
+        .collect();
+    (meta, keyed)
 }
 
 pub fn extract(kind: FileKind, d: &Datafile) -> Entries {
     let mut out = Entries::new();
+    let mut videos = HashSet::new();
     for (id, doc) in &d.docs {
         match kind {
             FileKind::History => {
-                out.insert(key(Collection::History, None, history_id(doc)), doc.clone());
+                // The first doc (by `_id`) of a video owns the `videoId` key; duplicates
+                // and docs without `videoId` are keyed by `_id` so none is lost.
+                let id = match str_field(doc, "videoId") {
+                    Some(v) if videos.insert(v) => v.to_owned(),
+                    _ => format!("_id:{}", doc_id(doc)),
+                };
+                out.insert(key(Collection::History, None, id), doc.clone());
             }
             FileKind::Playlists => extract_parent(
                 &mut out,
@@ -94,16 +122,31 @@ fn extract_parent(
     (parent_col, child_col): (Collection, Collection),
     child_id: fn(&Value) -> String,
 ) {
-    let (meta, items) = split_children(doc, children);
+    let (meta, items) = split_children(doc, children, child_id);
     out.insert(key(parent_col, None, id.to_owned()), meta);
-    for item in items {
-        out.insert(key(child_col, Some(id), child_id(&item)), item);
+    for (child, item) in items {
+        out.insert(key(child_col, Some(id), child), item);
     }
 }
 
-type Children = Vec<(String, Value)>;
 /// Child ids of each parent in `previous`, in file order.
 type PreviousOrder = BTreeMap<String, Vec<String>>;
+type NewOrder = fn(&(String, Value), &(String, Value)) -> Ordering;
+
+fn previous_order(
+    previous: &Datafile,
+    children: &str,
+    child_id: fn(&Value) -> String,
+) -> PreviousOrder {
+    previous
+        .docs
+        .iter()
+        .map(|(id, d)| {
+            let (_, kids) = split_children(d, children, child_id);
+            (id.clone(), kids.into_iter().map(|(k, _)| k).collect())
+        })
+        .collect()
+}
 
 pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafile {
     let mine = kind.collections();
@@ -111,16 +154,19 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
     let mut docs: BTreeMap<String, Value> = BTreeMap::new();
     match kind {
         FileKind::History => {
-            for (_, doc) in own() {
+            let mut local_ids: HashMap<&str, &Value> = HashMap::new();
+            for p in previous.docs.values() {
+                if let Some(v) = str_field(p, "videoId") {
+                    local_ids.entry(v).or_insert(&p["_id"]);
+                }
+            }
+            for (k, doc) in own() {
                 let mut doc = doc.clone();
-                let local = str_field(&doc, "videoId").and_then(|v| {
-                    previous
-                        .docs
-                        .values()
-                        .find(|p| str_field(p, "videoId") == Some(v))
-                });
-                if let (Some(p), Some(obj)) = (local, doc.as_object_mut()) {
-                    obj.insert("_id".into(), p["_id"].clone());
+                // Only the entry that owns the `videoId` key adopts the local `_id`;
+                // duplicates (keyed by `_id`) keep theirs.
+                let local = local_ids.get(k.id.as_str());
+                if let (Some(id), Some(obj)) = (local, doc.as_object_mut()) {
+                    obj.insert("_id".into(), (*id).clone());
                 }
                 docs.insert(doc_id(&doc).to_owned(), doc);
             }
@@ -128,32 +174,24 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
         FileKind::Playlists => rebuild_parents(
             &mut docs,
             own(),
-            Collection::Playlists,
-            "videos",
-            playlist_order,
-            &PreviousOrder::new(),
+            (Collection::Playlists, "videos"),
+            &previous_order(previous, "videos", playlist_item_id),
+            // shortcut: playlist order is not synced across devices; revisit if users ask
+            playlist_new_order,
         ),
-        FileKind::Profiles => {
-            let prev: PreviousOrder = previous
-                .docs
-                .iter()
-                .map(|(id, d)| {
-                    let (_, subs) = split_children(d, "subscriptions");
-                    (id.clone(), subs.iter().map(subscription_id).collect())
-                })
-                .collect();
-            rebuild_parents(
-                &mut docs,
-                own(),
-                Collection::Profiles,
-                "subscriptions",
-                sub_order,
-                &prev,
-            );
-        }
+        FileKind::Profiles => rebuild_parents(
+            &mut docs,
+            own(),
+            (Collection::Profiles, "subscriptions"),
+            &previous_order(previous, "subscriptions", subscription_id),
+            subscription_new_order,
+        ),
         FileKind::Settings | FileKind::SearchHistory => {
-            for (_, doc) in own() {
-                docs.insert(doc_id(doc).to_owned(), doc.clone());
+            for (k, doc) in own() {
+                if kind == FileKind::Settings && LOCAL_ONLY_SETTINGS.contains(&k.id.as_str()) {
+                    continue; // never accept a device-local setting from elsewhere
+                }
+                docs.insert(k.id.clone(), doc.clone());
             }
             if kind == FileKind::Settings {
                 for id in LOCAL_ONLY_SETTINGS {
@@ -170,34 +208,26 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
     }
 }
 
-/// Playlist videos: numeric `timeAdded` (absent = 0), then item id.
-fn playlist_order(_parent: &str, children: &mut Children, _prev: &PreviousOrder) {
+/// New playlist videos: numeric `timeAdded` (absent = 0), then item id.
+fn playlist_new_order(a: &(String, Value), b: &(String, Value)) -> Ordering {
     let time = |v: &Value| v.get("timeAdded").and_then(Value::as_f64).unwrap_or(0.0);
-    children.sort_by(|(ia, a), (ib, b)| time(a).total_cmp(&time(b)).then_with(|| ia.cmp(ib)));
+    time(&a.1)
+        .total_cmp(&time(&b.1))
+        .then_with(|| a.0.cmp(&b.0))
 }
 
-/// Known subscriptions keep `previous` order; new ones follow, sorted by name then id.
-fn sub_order(parent: &str, children: &mut Children, prev: &PreviousOrder) {
-    let known = prev.get(parent);
-    children.sort_by_key(
-        |(id, v)| match known.and_then(|k| k.iter().position(|x| x == id)) {
-            Some(p) => (p, String::new(), String::new()),
-            None => (
-                usize::MAX,
-                str_field(v, "name").unwrap_or_default().to_owned(),
-                id.clone(),
-            ),
-        },
-    );
+/// New subscriptions: by name, then id.
+fn subscription_new_order(a: &(String, Value), b: &(String, Value)) -> Ordering {
+    let name = |v: &Value| str_field(v, "name").unwrap_or_default().to_owned();
+    name(&a.1).cmp(&name(&b.1)).then_with(|| a.0.cmp(&b.0))
 }
 
 fn rebuild_parents<'a>(
     docs: &mut BTreeMap<String, Value>,
     own: impl Iterator<Item = (&'a EntryKey, &'a Value)>,
-    parent_col: Collection,
-    children_field: &str,
-    order: fn(&str, &mut Children, &PreviousOrder),
+    (parent_col, children_field): (Collection, &str),
     prev: &PreviousOrder,
+    new_order: NewOrder,
 ) {
     let mut kids: BTreeMap<&str, Children> = BTreeMap::new();
     let mut parents: Vec<(&str, &Value)> = Vec::new();
@@ -210,12 +240,32 @@ fn rebuild_parents<'a>(
     }
     for (id, meta) in parents {
         let mut children = kids.remove(id).unwrap_or_default();
-        order(id, &mut children, prev);
-        let mut doc: Map<String, Value> = meta.as_object().cloned().unwrap_or_default();
-        doc.insert(
-            children_field.to_owned(),
-            Value::Array(children.into_iter().map(|(_, v)| v).collect()),
+        // Items already in `previous` keep its order; new ones follow in `new_order`.
+        let pos: HashMap<&str, usize> = prev
+            .get(id)
+            .map(|ids| {
+                ids.iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.as_str(), i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        children.sort_by(
+            |a, b| match (pos.get(a.0.as_str()), pos.get(b.0.as_str())) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => new_order(a, b),
+            },
         );
+        let mut doc: Map<String, Value> = meta.as_object().cloned().unwrap_or_default();
+        // A non-array value left in the meta doc by `extract` is preserved as is.
+        if !children.is_empty() || !doc.contains_key(children_field) {
+            doc.insert(
+                children_field.to_owned(),
+                Value::Array(children.into_iter().map(|(_, v)| v).collect()),
+            );
+        }
         docs.insert(id.to_owned(), Value::Object(doc));
     }
 }
@@ -297,13 +347,24 @@ mod tests {
     }
 
     #[test]
-    fn playlist_items_sorted_by_time_added_and_orphans_dropped() {
+    fn playlist_keeps_previous_order_then_new_by_time_added_and_drops_orphans() {
+        // previous order (by hand) differs from timeAdded order and must be kept.
+        let previous = df(&[json!({"_id":"p","videos":[
+            {"playlistItemId":"late","timeAdded":9},
+            {"playlistItemId":"early","timeAdded":1}]})]);
         let mut e = Entries::new();
         e.insert(
             key(Collection::Playlists, None, "p"),
             json!({"_id":"p","playlistName":"x"}),
         );
-        for (id, t) in [("b", Some(5)), ("a", Some(5)), ("z", None), ("c", Some(1))] {
+        for (id, t) in [
+            ("early", Some(1)),
+            ("b", Some(5)),
+            ("a", Some(5)),
+            ("z", None),
+            ("late", Some(9)),
+            ("c", Some(2)),
+        ] {
             let mut v = json!({"playlistItemId": id});
             if let Some(t) = t {
                 v["timeAdded"] = json!(t);
@@ -314,15 +375,101 @@ mod tests {
             key(Collection::PlaylistItems, Some("gone"), "o"),
             json!({"playlistItemId":"o"}),
         );
-        let out = rebuild(FileKind::Playlists, &e, &Datafile::default());
+        let out = rebuild(FileKind::Playlists, &e, &previous);
         assert_eq!(out.docs.len(), 1);
-        let ids: Vec<_> = out.docs["p"]["videos"]
+        assert_eq!(
+            item_ids(&out.docs["p"], "videos", "playlistItemId"),
+            ["late", "early", "z", "c", "a", "b"]
+        );
+    }
+
+    fn item_ids<'a>(doc: &'a Value, field: &str, id: &str) -> Vec<&'a str> {
+        doc[field]
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v["playlistItemId"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["z", "c", "a", "b"]);
+            .map(|v| v[id].as_str().unwrap())
+            .collect()
+    }
+
+    fn assert_stable(kind: FileKind, d: &Datafile, expected_entries: usize) {
+        let e = extract(kind, d);
+        assert_eq!(e.len(), expected_entries);
+        assert_eq!(extract(kind, &rebuild(kind, &e, d)), e);
+        assert_eq!(rebuild(kind, &e, d).docs, d.docs);
+    }
+
+    #[test]
+    fn duplicate_history_video_ids_are_all_kept() {
+        let d = df(&[
+            json!({"_id":"a","videoId":"v","watchProgress":1}),
+            json!({"_id":"b","videoId":"v","watchProgress":2}),
+        ]);
+        let e = extract(FileKind::History, &d);
+        assert!(e.keys().any(|k| k.id == "v"));
+        assert!(e.keys().any(|k| k.id == "_id:b"));
+        assert_stable(FileKind::History, &d, 2);
+    }
+
+    #[test]
+    fn duplicate_playlist_videos_are_all_kept() {
+        let d = df(&[json!({"_id":"p","videos":[
+            {"videoId":"v","n":1},{"videoId":"v","n":2},{"videoId":"v","n":3},
+            {"playlistItemId":"i","n":4},{"playlistItemId":"i","n":5}]})]);
+        assert_stable(FileKind::Playlists, &d, 6);
+    }
+
+    #[test]
+    fn duplicate_and_keyless_subscriptions_are_all_kept() {
+        let d = df(&[json!({"_id":"P","subscriptions":[
+            {"id":"c","name":"A"},{"id":"c","name":"B"},{"name":"no id"},{"name":"no id"}]})]);
+        let e = extract(FileKind::Profiles, &d);
+        assert!(e.keys().any(|k| k.id.starts_with("json:")));
+        assert_stable(FileKind::Profiles, &d, 5);
+    }
+
+    #[test]
+    fn non_array_children_stay_in_the_parent_doc() {
+        for (kind, field) in [
+            (FileKind::Playlists, "videos"),
+            (FileKind::Profiles, "subscriptions"),
+        ] {
+            let d = df(&[json!({"_id":"x", field: "oops"})]);
+            assert_stable(kind, &d, 1);
+        }
+    }
+
+    #[test]
+    fn rebuild_ignores_local_only_settings_from_entries() {
+        let mut e = Entries::new();
+        e.insert(
+            key(Collection::Settings, None, "proxyPassword"),
+            json!({"_id":"proxyPassword","value":"remote"}),
+        );
+        e.insert(
+            key(Collection::Settings, None, "currentLocale"),
+            json!({"_id":"currentLocale","value":"fr"}),
+        );
+        let out = rebuild(FileKind::Settings, &e, &Datafile::default());
+        assert!(!out.docs.contains_key("proxyPassword"));
+        assert!(out.docs.contains_key("currentLocale"));
+
+        let previous = df(&[json!({"_id":"proxyPassword","value":"mine"})]);
+        let out = rebuild(FileKind::Settings, &e, &previous);
+        assert_eq!(out.docs["proxyPassword"]["value"], "mine");
+    }
+
+    #[test]
+    fn settings_and_search_history_are_keyed_by_entry_id() {
+        for (kind, col) in [
+            (FileKind::Settings, Collection::Settings),
+            (FileKind::SearchHistory, Collection::SearchHistory),
+        ] {
+            let mut e = Entries::new();
+            e.insert(key(col, None, "k"), json!({"value":1}));
+            let out = rebuild(kind, &e, &Datafile::default());
+            assert_eq!(out.docs["k"], json!({"value":1}));
+        }
     }
 
     #[test]
