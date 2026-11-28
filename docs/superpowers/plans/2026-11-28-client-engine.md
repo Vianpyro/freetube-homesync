@@ -98,9 +98,9 @@ pub struct FsDataDir { pub dir: PathBuf, pub backup_dir: PathBuf }
 ```
 `read_all` : dossier absent → `Missing` ; fichier absent → `Datafile::default()` ; `nedb::parse` en erreur → `Corrupt`. `write_all` : pour chaque fichier dont le contenu change, copie l'ancien dans `backup_dir/<nom>.<horodatage ms>` (garder les 5 plus récents par fichier), écrit `<nom>.ftsync-tmp` dans le même dossier puis `rename` ; un fichier inchangé n'est pas réécrit.
 
-- [ ] **Step 1: Tests** (`tempfile`) : `missing_dir_is_an_error_not_empty`, `missing_file_reads_as_empty`, `corrupt_file_is_an_error_naming_the_file`, `write_is_atomic_and_backs_up` (après écriture : contenu nouveau, sauvegarde identique à l'ancien, aucun `.ftsync-tmp` restant), `keeps_only_five_backups`, `unchanged_file_is_not_rewritten` (mtime inchangé).
-- [ ] **Step 2–4:** RED → implémenter → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): read and atomically write FreeTube datafiles with backups"`
+- [x] **Step 1: Tests** (`tempfile`) : `missing_dir_is_an_error_not_empty`, `missing_file_reads_as_empty`, `corrupt_file_is_an_error_naming_the_file`, `write_is_atomic_and_backs_up` (après écriture : contenu nouveau, sauvegarde identique à l'ancien, aucun `.ftsync-tmp` restant), `keeps_only_five_backups`, `unchanged_file_is_not_rewritten` (mtime inchangé).
+- [x] **Step 2–4:** RED → implémenter → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): read and atomically write FreeTube datafiles with backups"`
 
 ---
 
