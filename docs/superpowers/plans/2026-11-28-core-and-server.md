@@ -262,7 +262,7 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 
 `pull` : lignes `state` de `user` avec `seq > since`, triées par `seq`, au plus `limit` ; `next` = plus grand `seq` renvoyé (ou `since` si aucune), `more` = il en reste.
 
-- [ ] **Step 1: Tests dans `store.rs`**
+- [x] **Step 1: Tests dans `store.rs`**
 
 ```rust
 #[test] fn push_then_pull_since_zero_returns_compacted_state() {}
@@ -276,10 +276,10 @@ Schéma : `users(id INTEGER PRIMARY KEY, iss TEXT, sub TEXT, UNIQUE(iss, sub))` 
 #[test] fn pull_pages_with_limit_and_more_flag() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
-- [ ] **Step 3:** Implémenter.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(server): SQLite store with per-user last-write-wins state"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-server` → FAIL.
+- [x] **Step 3:** Implémenter.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(server): SQLite store with per-user last-write-wins state"`
 
 ---
 
