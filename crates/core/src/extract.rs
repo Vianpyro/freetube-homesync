@@ -148,84 +148,108 @@ fn previous_order(
         .collect()
 }
 
+type OwnEntries<'a> = [(&'a EntryKey, &'a Value)];
+
 pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafile {
     let mine = kind.collections();
-    let own = || entries.iter().filter(|(k, _)| mine.contains(&k.collection));
-    let mut docs: BTreeMap<String, Value> = BTreeMap::new();
-    match kind {
-        FileKind::History => {
-            let mut local_ids: HashMap<&str, &Value> = HashMap::new();
-            for p in previous.docs.values() {
-                if let Some(v) = str_field(p, "videoId") {
-                    local_ids.entry(v).or_insert(&p["_id"]);
-                }
-            }
-            // `_id`s kept by entries that do not adopt a local one: an adopter must not take them.
-            let kept: HashSet<&str> = own()
-                .filter(|(k, _)| !local_ids.contains_key(k.id.as_str()))
-                .map(|(_, d)| doc_id(d))
-                .collect();
-            for (k, doc) in own() {
-                let mut doc = doc.clone();
-                // Only the entry that owns the `videoId` key adopts the local `_id`;
-                // duplicates (keyed by `_id`) keep theirs.
-                let local = local_ids
-                    .get(k.id.as_str())
-                    .filter(|id| id.as_str().is_none_or(|s| !kept.contains(s)));
-                if let (Some(id), Some(obj)) = (local, doc.as_object_mut()) {
-                    obj.insert("_id".into(), (*id).clone());
-                }
-                // Last line of defence: never overwrite another doc, rename instead.
-                let base = doc_id(&doc).to_owned();
-                let mut id = base.clone();
-                let mut n = 2;
-                while docs.contains_key(&id) {
-                    id = format!("{base}#{n}");
-                    n += 1;
-                }
-                if id != base
-                    && let Some(obj) = doc.as_object_mut()
-                {
-                    obj.insert("_id".into(), Value::String(id.clone()));
-                }
-                docs.insert(id, doc);
-            }
-        }
+    let own: Vec<_> = entries
+        .iter()
+        .filter(|(k, _)| mine.contains(&k.collection))
+        .collect();
+    let docs = match kind {
+        FileKind::History => rebuild_history(&own, previous),
         FileKind::Playlists => rebuild_parents(
-            &mut docs,
-            own(),
+            &own,
             (Collection::Playlists, "videos"),
             &previous_order(previous, "videos", playlist_item_id),
             // shortcut: playlist order is not synced across devices; revisit if users ask
             playlist_new_order,
         ),
         FileKind::Profiles => rebuild_parents(
-            &mut docs,
-            own(),
+            &own,
             (Collection::Profiles, "subscriptions"),
             &previous_order(previous, "subscriptions", subscription_id),
             subscription_new_order,
         ),
-        FileKind::Settings | FileKind::SearchHistory => {
-            for (k, doc) in own() {
-                if kind == FileKind::Settings && LOCAL_ONLY_SETTINGS.contains(&k.id.as_str()) {
-                    continue; // never accept a device-local setting from elsewhere
-                }
-                docs.insert(k.id.clone(), doc.clone());
-            }
-            if kind == FileKind::Settings {
-                for id in LOCAL_ONLY_SETTINGS {
-                    if let Some(p) = previous.docs.get(*id) {
-                        docs.insert((*id).to_owned(), p.clone());
-                    }
-                }
-            }
-        }
-    }
+        FileKind::Settings => rebuild_settings(&own, previous),
+        FileKind::SearchHistory => rebuild_keyed(&own),
+    };
     Datafile {
         docs,
         indexes: previous.indexes.clone(),
     }
+}
+
+fn rebuild_keyed(own: &OwnEntries) -> BTreeMap<String, Value> {
+    own.iter()
+        .map(|(k, doc)| (k.id.clone(), (*doc).clone()))
+        .collect()
+}
+
+/// Synced settings from entries, plus the device-local ones kept from `previous`.
+fn rebuild_settings(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Value> {
+    // never accept a device-local setting from elsewhere
+    let synced: Vec<_> = own
+        .iter()
+        .filter(|(k, _)| !LOCAL_ONLY_SETTINGS.contains(&k.id.as_str()))
+        .copied()
+        .collect();
+    let mut docs = rebuild_keyed(&synced);
+    for id in LOCAL_ONLY_SETTINGS {
+        if let Some(p) = previous.docs.get(*id) {
+            docs.insert((*id).to_owned(), p.clone());
+        }
+    }
+    docs
+}
+
+/// First free `_id` for `base`: `base` itself, else `base#2`, `base#3`, ...
+fn free_id(docs: &BTreeMap<String, Value>, base: &str) -> String {
+    let mut id = base.to_owned();
+    let mut n = 2;
+    while docs.contains_key(&id) {
+        id = format!("{base}#{n}");
+        n += 1;
+    }
+    id
+}
+
+fn set_id(doc: &mut Value, id: &str) {
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("_id".into(), Value::String(id.to_owned()));
+    }
+}
+
+fn rebuild_history(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Value> {
+    let mut local_ids: HashMap<&str, &str> = HashMap::new();
+    for p in previous.docs.values() {
+        if let Some(v) = str_field(p, "videoId") {
+            local_ids.entry(v).or_insert_with(|| doc_id(p));
+        }
+    }
+    // `_id`s kept by entries that do not adopt a local one: an adopter must not take them.
+    let kept: HashSet<&str> = own
+        .iter()
+        .filter(|(k, _)| !local_ids.contains_key(k.id.as_str()))
+        .map(|(_, d)| doc_id(d))
+        .collect();
+    let mut docs = BTreeMap::new();
+    for (k, doc) in own {
+        let mut doc = (*doc).clone();
+        // Only the entry that owns the `videoId` key adopts the local `_id`;
+        // duplicates (keyed by `_id`) keep theirs.
+        let local = local_ids
+            .get(k.id.as_str())
+            .filter(|id| !kept.contains(*id));
+        if let Some(id) = local {
+            set_id(&mut doc, id);
+        }
+        // Last line of defence: never overwrite another doc, rename instead.
+        let id = free_id(&docs, doc_id(&doc));
+        set_id(&mut doc, &id);
+        docs.insert(id, doc);
+    }
+    docs
 }
 
 /// New playlist videos: numeric `timeAdded` (absent = 0), then item id.
@@ -242,52 +266,51 @@ fn subscription_new_order(a: &(String, Value), b: &(String, Value)) -> Ordering 
     name(&a.1).cmp(&name(&b.1)).then_with(|| a.0.cmp(&b.0))
 }
 
-fn rebuild_parents<'a>(
-    docs: &mut BTreeMap<String, Value>,
-    own: impl Iterator<Item = (&'a EntryKey, &'a Value)>,
+/// Items already in `previous` keep its order; new ones follow in `new_order`.
+fn sort_children(children: &mut Children, previous: Option<&Vec<String>>, new_order: NewOrder) {
+    let pos: HashMap<&str, usize> = previous
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    children.sort_by(
+        |a, b| match (pos.get(a.0.as_str()), pos.get(b.0.as_str())) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => new_order(a, b),
+        },
+    );
+}
+
+fn rebuild_parents(
+    own: &OwnEntries,
     (parent_col, children_field): (Collection, &str),
     prev: &PreviousOrder,
     new_order: NewOrder,
-) {
+) -> BTreeMap<String, Value> {
     let mut kids: BTreeMap<&str, Children> = BTreeMap::new();
-    let mut parents: Vec<(&str, &Value)> = Vec::new();
     for (k, v) in own {
-        if k.collection == parent_col {
-            parents.push((&k.id, v));
-        } else if let Some(p) = &k.parent {
-            kids.entry(p).or_default().push((k.id.clone(), v.clone()));
+        if let (Some(p), true) = (&k.parent, k.collection != parent_col) {
+            kids.entry(p)
+                .or_default()
+                .push((k.id.clone(), (*v).clone()));
         }
     }
-    for (id, meta) in parents {
-        let mut children = kids.remove(id).unwrap_or_default();
-        // Items already in `previous` keep its order; new ones follow in `new_order`.
-        let pos: HashMap<&str, usize> = prev
-            .get(id)
-            .map(|ids| {
-                ids.iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
-        children.sort_by(
-            |a, b| match (pos.get(a.0.as_str()), pos.get(b.0.as_str())) {
-                (Some(x), Some(y)) => x.cmp(y),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => new_order(a, b),
-            },
-        );
+    let mut docs = BTreeMap::new();
+    for (k, meta) in own.iter().filter(|(k, _)| k.collection == parent_col) {
+        let mut children = kids.remove(k.id.as_str()).unwrap_or_default();
+        sort_children(&mut children, prev.get(&k.id), new_order);
         let mut doc: Map<String, Value> = meta.as_object().cloned().unwrap_or_default();
         // A non-array value left in the meta doc by `extract` is preserved as is.
         if !children.is_empty() || !doc.contains_key(children_field) {
-            doc.insert(
-                children_field.to_owned(),
-                Value::Array(children.into_iter().map(|(_, v)| v).collect()),
-            );
+            let items = children.into_iter().map(|(_, v)| v).collect();
+            doc.insert(children_field.to_owned(), Value::Array(items));
         }
-        docs.insert(id.to_owned(), Value::Object(doc));
+        docs.insert(k.id.clone(), Value::Object(doc));
     }
+    docs
 }
 
 #[cfg(test)]
@@ -336,6 +359,36 @@ mod tests {
                 df(&[json!({"_id":"cats","lastUpdatedAt":1700000000000_i64})])
             }
         }
+    }
+
+    #[test]
+    fn file_names_are_pinned() {
+        let names: Vec<_> = FileKind::ALL.iter().map(|k| k.file_name()).collect();
+        assert_eq!(
+            names,
+            [
+                "history.db",
+                "playlists.db",
+                "profiles.db",
+                "settings.db",
+                "search-history.db"
+            ]
+        );
+    }
+
+    #[test]
+    fn history_entries_sharing_an_id_are_both_kept() {
+        let mut e = Entries::new();
+        for (v, n) in [("v1", 1), ("v2", 2)] {
+            e.insert(
+                key(Collection::History, None, v),
+                json!({"_id":"X","videoId":v,"n":n}),
+            );
+        }
+        let out = rebuild(FileKind::History, &e, &Datafile::default());
+        assert_eq!(out.docs.len(), 2);
+        assert_eq!(out.docs["X"]["n"], 1);
+        assert_eq!(out.docs["X#2"], json!({"_id":"X#2","videoId":"v2","n":2}));
     }
 
     #[test]
