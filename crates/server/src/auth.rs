@@ -64,26 +64,61 @@ pub struct Verifier {
     min_refresh: Duration,
 }
 
-async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T, AuthError> {
-    let resp = http.get(url).send().await.map_err(|_| AuthError::Jwks)?;
+/// Error text with its causes; only URLs and transport details, never tokens.
+fn describe(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    text
+}
+
+async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T, String> {
+    let resp = http.get(url).send().await.map_err(|e| describe(&e))?;
     resp.error_for_status()
-        .map_err(|_| AuthError::Jwks)?
+        .map_err(|e| describe(&e))?
         .json()
         .await
-        .map_err(|_| AuthError::Jwks)
+        .map_err(|e| describe(&e))
+}
+
+/// Equal, or equal once one trailing slash is ignored on either side.
+fn same_issuer(a: &str, b: &str) -> bool {
+    a.strip_suffix('/').unwrap_or(a) == b.strip_suffix('/').unwrap_or(b)
 }
 
 impl Verifier {
     /// Resolves `jwks_uri` from `{issuer}/.well-known/openid-configuration` and loads the keys.
+    ///
+    /// The issuer the IdP advertises (which may differ from `cfg.issuer` by one trailing slash)
+    /// becomes the expected token `iss`.
     pub async fn discover(cfg: AuthConfig, http: reqwest::Client) -> Result<Self, AuthError> {
+        Self::discover_explained(cfg, http)
+            .await
+            .map_err(|_| AuthError::Jwks)
+    }
+
+    /// Same as [`Verifier::discover`], with a human-readable cause for operator logs.
+    pub async fn discover_explained(
+        mut cfg: AuthConfig,
+        http: reqwest::Client,
+    ) -> Result<Self, String> {
         let url = format!(
             "{}/.well-known/openid-configuration",
             cfg.issuer.trim_end_matches('/')
         );
         let doc: Discovery = get_json(&http, &url).await?;
-        if doc.issuer != cfg.issuer {
-            return Err(AuthError::Jwks); // mix-up protection
+        if !same_issuer(&doc.issuer, &cfg.issuer) {
+            // mix-up protection
+            return Err(format!(
+                "discovery document issuer {} does not match the configured one",
+                doc.issuer
+            ));
         }
+        cfg.issuer = doc.issuer;
         let jwks = get_json(&http, &doc.jwks_uri).await?;
         Ok(Self {
             cfg,
@@ -93,6 +128,11 @@ impl Verifier {
             last_refresh: Mutex::new(None),
             min_refresh: MIN_REFRESH_INTERVAL,
         })
+    }
+
+    /// The issuer tokens must carry (the IdP's own spelling when discovered).
+    pub fn issuer(&self) -> &str {
+        &self.cfg.issuer
     }
 
     /// Test hook: shortens the refresh throttle so expiry can be tested without sleeping.
@@ -168,7 +208,9 @@ impl Verifier {
             return Ok(());
         }
         *last = Some(Instant::now());
-        let fresh = get_json(&self.http, uri).await?;
+        let fresh = get_json(&self.http, uri)
+            .await
+            .map_err(|_| AuthError::Jwks)?;
         *self.jwks.write().await = fresh;
         Ok(())
     }

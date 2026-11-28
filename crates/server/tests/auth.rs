@@ -1,17 +1,13 @@
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use common::TestIdp;
+use common::{Stub, TestIdp, good_doc, stub};
 use ftsync_server::auth::{AuthConfig, AuthError, Verifier};
-use jsonwebtoken::jwk::JwkSet;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 const ISS: &str = "https://idp.example";
 const AUD: &str = "freetube";
@@ -163,52 +159,6 @@ async fn forbidden_is_only_reported_for_authentic_tokens() {
     assert_invalid(&v, &TestIdp::new().token(claims(ISS))).await;
 }
 
-/// Tiny HTTP stub: serves the discovery document and a JWKS, counting JWKS fetches.
-struct Stub {
-    base: String,
-    jwks: Arc<Mutex<String>>,
-    hits: Arc<AtomicUsize>,
-}
-
-async fn stub(discovery: impl Fn(&str) -> String + Send + 'static, jwks: &JwkSet) -> Stub {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let body = Arc::new(Mutex::new(serde_json::to_string(jwks).unwrap()));
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (b, j, h) = (base.clone(), body.clone(), hits.clone());
-    tokio::spawn(async move {
-        loop {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let path = req.split_whitespace().nth(1).unwrap_or("");
-            let (status, body) = match path {
-                "/.well-known/openid-configuration" => ("200 OK", discovery(&b)),
-                "/jwks" => {
-                    h.fetch_add(1, Ordering::SeqCst);
-                    ("200 OK", j.lock().unwrap().clone())
-                }
-                _ => ("404 Not Found", String::new()),
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
-    });
-    Stub {
-        base,
-        jwks: body,
-        hits,
-    }
-}
-
-fn good_doc(base: &str) -> String {
-    json!({"issuer": base, "jwks_uri": format!("{base}/jwks")}).to_string()
-}
-
 async fn discover(s: &Stub) -> Result<Verifier, AuthError> {
     Verifier::discover(cfg(&s.base, None), reqwest::Client::new()).await
 }
@@ -242,18 +192,6 @@ async fn discover_failures_are_jwks_errors() {
     // Unreachable issuer.
     let r = Verifier::discover(cfg("http://127.0.0.1:1", None), reqwest::Client::new()).await;
     assert!(matches!(r, Err(AuthError::Jwks)));
-}
-
-#[tokio::test]
-async fn trailing_slash_in_issuer_still_discovers() {
-    let idp = TestIdp::new();
-    let s = stub(
-        |b| json!({"issuer": format!("{b}/"), "jwks_uri": format!("{b}/jwks")}).to_string(),
-        &idp.jwks,
-    )
-    .await;
-    let r = Verifier::discover(cfg(&format!("{}/", s.base), None), reqwest::Client::new()).await;
-    assert!(r.is_ok());
 }
 
 #[tokio::test]
@@ -342,4 +280,62 @@ async fn refresh_is_retried_once_the_interval_has_elapsed() {
         assert_invalid(&v, &TestIdp::with_kid("ghost").token(claims(&s.base))).await;
         assert_eq!(s.hits.load(Ordering::SeqCst), expected);
     }
+}
+
+fn doc_with_issuer(issuer: &'static str) -> impl Fn(&str) -> String + Send + 'static {
+    move |b| {
+        let issuer = issuer.replace("{b}", b);
+        json!({"issuer": issuer, "jwks_uri": format!("{b}/jwks")}).to_string()
+    }
+}
+
+#[tokio::test]
+async fn idp_issuer_with_trailing_slash_is_adopted_verbatim() {
+    let idp = TestIdp::new();
+    let s = stub(doc_with_issuer("{b}/"), &idp.jwks).await;
+    let v = discover(&s).await.unwrap();
+    let canonical = format!("{}/", s.base);
+    assert_eq!(v.issuer(), canonical);
+    let id = v.verify(&idp.token(claims(&canonical))).await.unwrap();
+    assert_eq!(id.iss, canonical);
+    assert_invalid(&v, &idp.token(claims(&s.base))).await;
+}
+
+#[tokio::test]
+async fn configured_trailing_slash_is_dropped_for_the_idp_form() {
+    let idp = TestIdp::new();
+    let s = stub(doc_with_issuer("{b}"), &idp.jwks).await;
+    let c = cfg(&format!("{}/", s.base), None);
+    let v = Verifier::discover(c, reqwest::Client::new()).await.unwrap();
+    assert_eq!(v.issuer(), s.base);
+    assert!(v.verify(&idp.token(claims(&s.base))).await.is_ok());
+    assert_invalid(&v, &idp.token(claims(&format!("{}/", s.base)))).await;
+}
+
+#[tokio::test]
+async fn issuer_differing_beyond_one_trailing_slash_is_refused() {
+    let idp = TestIdp::new();
+    for doc in ["{b}/v2", "{b}//", "{b}/x/"] {
+        let s = stub(doc_with_issuer(doc), &idp.jwks).await;
+        assert!(matches!(discover(&s).await, Err(AuthError::Jwks)));
+    }
+}
+
+#[tokio::test]
+async fn discover_explains_why_it_failed_without_secrets() {
+    let idp = TestIdp::new();
+    let s = stub(doc_with_issuer("https://other.example"), &idp.jwks).await;
+    let e = Verifier::discover_explained(cfg(&s.base, None), reqwest::Client::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        e.contains("issuer") && e.contains("https://other.example"),
+        "{e}"
+    );
+    let e = Verifier::discover_explained(cfg("http://127.0.0.1:1", None), reqwest::Client::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(e.contains("127.0.0.1:1"), "{e}");
 }

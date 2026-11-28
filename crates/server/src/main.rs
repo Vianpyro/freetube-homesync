@@ -92,9 +92,9 @@ async fn verifier(cfg: &ServerConfig) -> Result<Verifier, String> {
         audience: cfg.audience.clone(),
         required_claim: cfg.required_claim.clone(),
     };
-    Verifier::discover(auth, http)
+    Verifier::discover_explained(auth, http)
         .await
-        .map_err(|_| format!("cannot load the OIDC keys of {}", cfg.issuer))
+        .map_err(|e| format!("cannot load the OIDC keys of {}: {e}", cfg.issuer))
 }
 
 /// Drops limiter entries whose quota is fully replenished.

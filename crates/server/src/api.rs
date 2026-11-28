@@ -334,7 +334,7 @@ fn page_params(q: Result<Query<PullQuery>, QueryRejection>) -> Result<(i64, usiz
 
 async fn server_info(State(s): State<AppState>) -> Json<ServerInfo> {
     Json(ServerInfo {
-        issuer: s.cfg.issuer.clone(),
+        issuer: s.verifier.issuer().to_owned(),
         client_id: s.cfg.client_id.clone(),
         api_version: API_VERSION,
     })

@@ -78,3 +78,55 @@ impl TestIdp {
         jsonwebtoken::encode(&header, &claims, &self.key).expect("sign test token")
     }
 }
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Tiny HTTP stub: serves the discovery document and a JWKS, counting JWKS fetches.
+pub struct Stub {
+    pub base: String,
+    pub jwks: Arc<Mutex<String>>,
+    pub hits: Arc<AtomicUsize>,
+}
+
+pub async fn stub(discovery: impl Fn(&str) -> String + Send + 'static, jwks: &JwkSet) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let body = Arc::new(Mutex::new(serde_json::to_string(jwks).unwrap()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (b, j, h) = (base.clone(), body.clone(), hits.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = req.split_whitespace().nth(1).unwrap_or("");
+            let (status, body) = match path {
+                "/.well-known/openid-configuration" => ("200 OK", discovery(&b)),
+                "/jwks" => {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", j.lock().unwrap().clone())
+                }
+                _ => ("404 Not Found", String::new()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    Stub {
+        base,
+        jwks: body,
+        hits,
+    }
+}
+
+pub fn good_doc(base: &str) -> String {
+    serde_json::json!({"issuer": base, "jwks_uri": format!("{base}/jwks")}).to_string()
+}

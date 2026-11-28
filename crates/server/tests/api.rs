@@ -738,3 +738,35 @@ async fn ipv4_mapped_addresses_keep_their_ipv4_bucket() {
         StatusCode::TOO_MANY_REQUESTS
     );
 }
+
+#[tokio::test]
+async fn config_advertises_the_issuer_discovered_from_the_idp() {
+    let idp = TestIdp::new();
+    let s = common::stub(
+        |b| json!({"issuer": format!("{b}/"), "jwks_uri": format!("{b}/jwks")}).to_string(),
+        &idp.jwks,
+    )
+    .await;
+    let auth = AuthConfig {
+        issuer: s.base.clone(),
+        audience: AUD.into(),
+        required_claim: None,
+    };
+    let verifier = Verifier::discover(auth, reqwest::Client::new())
+        .await
+        .unwrap();
+    let mut cfg = config(&[]).unwrap();
+    cfg.issuer = s.base.clone();
+    let state = AppState::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        Arc::new(verifier),
+        Arc::new(cfg),
+    );
+    let a = App {
+        idp,
+        app: router(state),
+    };
+    let (status, v) = a.get("/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["issuer"], format!("{}/", s.base));
+}
