@@ -383,7 +383,7 @@ Codes : 400 validation, 401 jeton absent/`Invalid` (avec `WWW-Authenticate: Bear
 
 Scénario du test : deux appareils A et B partent du même jeu de fichiers (fixtures inline : historique, une playlist, un profil avec abonnements, réglages dont `bounds`). En parallèle : A regarde v1 (nouveau `watchProgress`) et ajoute une vidéo à la playlist ; B supprime v2 de l'historique, ajoute un abonnement et change `bounds`. Chacun : `diff(base, actuel)` → push → pull depuis son `since` → `apply_pulled` → `rebuild`. Puis un second tour de pull pour chacun.
 
-- [ ] **Step 1: Test**
+- [x] **Step 1: Test**
 
 ```rust
 #[tokio::test] async fn two_devices_converge_without_loss() {
@@ -393,13 +393,13 @@ Scénario du test : deux appareils A et B partent du même jeu de fichiers (fixt
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test --workspace` → PASS (sinon corriger dans la task fautive, avec son test).
-- [ ] **Step 3:** `Dockerfile` : étape build `rust:1-bookworm`, `cargo build --release -p ftsync-server --locked` ; étape finale `gcr.io/distroless/cc-debian12:nonroot`, binaire en `/usr/local/bin/ftsync-server`, `VOLUME /data`, `EXPOSE 8080`, `USER nonroot`.
-- [ ] **Step 4:** `docker build -t ftsync-server:dev .` puis :
+- [x] **Step 2:** `scripts/cargo.sh test --workspace` → PASS (sinon corriger dans la task fautive, avec son test).
+- [x] **Step 3:** `Dockerfile` : étape build `rust:1-bookworm`, `cargo build --release -p ftsync-server --locked` ; étape finale `gcr.io/distroless/cc-debian12:nonroot`, binaire en `/usr/local/bin/ftsync-server`, `VOLUME /data`, `EXPOSE 8080`, `USER nonroot`.
+- [x] **Step 4:** `docker build -t ftsync-server:dev .` puis :
   ```sh
   docker run -d --name ftsync-smoke -e FTSYNC_ISSUER=https://idp.thevhome.com/auth/v1 -e FTSYNC_CLIENT_ID=freetube-homesync --tmpfs /data:uid=65532 ftsync-server:dev
   docker run --rm --network container:ftsync-smoke curlimages/curl -fsS http://127.0.0.1:8080/healthz
   docker rm -f ftsync-smoke
   ```
   Attendu : `ok` (la découverte OIDC ne dépend pas du client, seulement de l'émetteur public). Vérifier aussi qu'avec `FTSYNC_ISSUER=https://invalid.example` le conteneur quitte avec un message d'erreur clair et un code non nul.
-- [ ] **Step 5:** `git commit -m "test(server): two-device convergence; build distroless image"`
+- [x] **Step 5:** `git commit -m "test(server): two-device convergence; build distroless image"`
