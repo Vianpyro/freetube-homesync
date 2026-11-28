@@ -61,6 +61,46 @@ fn build(extra: &[(&str, &str)], required_claim: Option<(String, String)>) -> Ap
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn pushes_beyond_the_global_slots_wait_then_get_429() {
+    let idp = TestIdp::new();
+    let verifier = Verifier::with_jwks(
+        AuthConfig {
+            issuer: ISS.into(),
+            audience: AUD.into(),
+            required_claim: None,
+        },
+        idp.jwks.clone(),
+    );
+    let state = AppState::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        Arc::new(verifier),
+        Arc::new(config(&[]).unwrap()),
+    );
+    let slots = state.push_slots.clone();
+    let a = App {
+        idp,
+        app: router(state),
+    };
+    let t = a.token("alice");
+    let busy = slots
+        .acquire_many(u32::try_from(ftsync_server::api::PUSH_SLOTS).unwrap())
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let (s, v) = a.post(&t, push_body(vec![history("a")])).await;
+    assert_eq!(
+        (s, error_code(&v)),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+    drop(busy);
+    assert_eq!(
+        a.post(&t, push_body(vec![history("a")])).await.0,
+        StatusCode::OK
+    );
+}
+
 fn app(extra: &[(&str, &str)]) -> App {
     build(extra, None)
 }
@@ -657,7 +697,7 @@ async fn not_found_and_method_not_allowed_have_json_bodies() {
 }
 
 #[tokio::test]
-async fn real_ip_header_list_uses_the_first_element() {
+async fn real_ip_header_list_uses_the_rightmost_element() {
     let a = app(&[
         ("FTSYNC_RATE_PER_MIN_IP", "1"),
         ("FTSYNC_REAL_IP_HEADER", "X-Forwarded-For"),
@@ -669,10 +709,11 @@ async fn real_ip_header_list_uses_the_first_element() {
             Some(("x-forwarded-for", h)),
         ))
     };
-    assert_eq!(go("1.1.1.1, 10.0.0.1").await.0, StatusCode::OK);
-    assert_eq!(go("2.2.2.2, 10.0.0.1").await.0, StatusCode::OK);
+    // the client controls the left part, the nearest proxy appended the right one
+    assert_eq!(go("9.9.9.9, 1.1.1.1").await.0, StatusCode::OK);
+    assert_eq!(go("9.9.9.9, 2.2.2.2").await.0, StatusCode::OK);
     assert_eq!(
-        go(" 1.1.1.1 ,10.0.0.9").await.0,
+        go("8.8.8.8 , 1.1.1.1 ").await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
 }
@@ -717,6 +758,11 @@ impl std::io::Write for LogBuf {
 
 impl LogBuf {
     fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        // With a single live dispatcher tracing-core caches callsite interest from whichever
+        // thread registers a callsite first, so a parallel test could disable our events.
+        // A second, permanent dispatcher keeps the per-event check.
+        static PIN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        PIN.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         let me = self.clone();
         let sub = tracing_subscriber::fmt()
             .json()

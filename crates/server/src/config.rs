@@ -17,6 +17,8 @@ pub struct ServerConfig {
     pub quota_entries: usize,
     pub rate_per_min_user: u32,
     pub rate_per_min_ip: u32,
+    /// Client address header (`FTSYNC_REAL_IP_HEADER`), rightmost element of a list. Only set
+    /// it behind a proxy that sets or overwrites it, otherwise clients pick their own bucket.
     pub real_ip_header: Option<String>,
 }
 

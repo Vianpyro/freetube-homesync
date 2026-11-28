@@ -25,6 +25,7 @@ use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, Verifier};
@@ -33,6 +34,9 @@ use crate::store::{Store, StoreError};
 
 const DEFAULT_PULL_LIMIT: usize = 1_000;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pushes buffered and applied at once, whatever the users; more wait up to `PUSH_WAIT`.
+pub const PUSH_SLOTS: usize = 16;
+const PUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// Keyed limiters; `main` prunes them periodically.
 pub struct Limits {
@@ -52,6 +56,7 @@ pub struct AppState {
     pub limits: Arc<Limits>,
     /// New at every process start, see `ServerInfo::epoch`.
     pub epoch: Uuid,
+    pub push_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -66,6 +71,7 @@ impl AppState {
             cfg,
             limits: Arc::new(limits),
             epoch: Uuid::new_v4(),
+            push_slots: Arc::new(Semaphore::new(PUSH_SLOTS)),
         }
     }
 }
@@ -177,7 +183,8 @@ fn client_ip(req: &Request, header: Option<&str>) -> IpAddr {
     let from_header = header
         .and_then(|name| req.headers().get(name))
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next()?.trim().parse().ok());
+        // The rightmost element is the one our own proxy appended; the rest is client-supplied.
+        .and_then(|v| v.rsplit(',').next()?.trim().parse().ok());
     let peer = || {
         req.extensions()
             .get::<ConnectInfo<SocketAddr>>()
@@ -346,6 +353,9 @@ async fn push(State(s): State<AppState>, req: Request) -> Response {
 
 async fn push_for(s: &AppState, user: i64, body: Body) -> Result<Json<PushResponse>, ApiError> {
     limit_user(s, user)?;
+    let Ok(Ok(_slot)) = tokio::time::timeout(PUSH_WAIT, s.push_slots.acquire()).await else {
+        return Err(ApiError::RateLimited);
+    };
     let bytes = read_body(body, s.cfg.max_body_bytes).await?;
     // One bad entry must not block the user's whole sync: apply the rest, name the refused.
     let (changes, rejected): (Vec<_>, Vec<_>) = parse_push(&bytes)?
