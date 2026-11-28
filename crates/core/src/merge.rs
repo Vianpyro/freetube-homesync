@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -8,12 +8,20 @@ use crate::api::{MAX_DOC_BYTES, MAX_KEY_CHARS};
 use crate::model::{Collection, Entries, EntryKey};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Change {
     pub id: Uuid,
     pub key: EntryKey,
+    /// Required, `null` for a deletion: a misspelled field must not read as one.
+    #[serde(deserialize_with = "present")]
     pub doc: Option<Value>,
     pub changed_at: i64,
     pub device_id: Uuid,
+}
+
+/// `deserialize_with` makes serde require the field even though it is an `Option`.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Option::deserialize(d)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -303,6 +311,24 @@ mod tests {
             keyed(h, None, "i", Some(too_big)),
         ] {
             assert!(!bad.is_valid(), "{:?}", bad.key);
+        }
+    }
+
+    #[test]
+    fn change_json_must_name_doc_and_nothing_unknown() {
+        let good = r#"{"id":"00000000-0000-0000-0000-000000000001","key":{"collection":"history","id":"a"},"doc":null,"changed_at":1,"device_id":"00000000-0000-0000-0000-000000000002"}"#;
+        let c: Change = serde_json::from_str(good).unwrap();
+        assert_eq!((c.key.parent, c.doc), (None, None));
+        let with_doc = good.replace(r#""doc":null"#, r#""doc":{"x":1}"#);
+        let c: Change = serde_json::from_str(&with_doc).unwrap();
+        assert_eq!(c.doc, Some(json!({"x":1})));
+        for bad in [
+            good.replace(r#""doc":null"#, r#""dco":null"#),
+            good.replace(r#""doc":null,"#, ""),
+            good.replace(r#""changed_at""#, r#""extra":1,"changed_at""#),
+            good.replace(r#""id":"a""#, r#""id":"a","parnet":"p""#),
+        ] {
+            assert!(serde_json::from_str::<Change>(&bad).is_err(), "{bad}");
         }
     }
 

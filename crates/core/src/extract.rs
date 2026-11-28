@@ -193,9 +193,16 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
     }
 }
 
+/// Docs keyed and `_id`'d by their entry id, so a foreign `_id` cannot overwrite another doc.
+/// A NeDB line must be an object: a non-object doc (only a foreign client sends one) is dropped.
 fn rebuild_keyed(own: &OwnEntries) -> BTreeMap<String, Value> {
     own.iter()
-        .map(|(k, doc)| (k.id.clone(), (*doc).clone()))
+        .filter(|(_, doc)| doc.is_object())
+        .map(|(k, doc)| {
+            let mut doc = (*doc).clone();
+            set_id(&mut doc, &k.id);
+            (k.id.clone(), doc)
+        })
         .collect()
 }
 
@@ -233,6 +240,14 @@ fn set_id(doc: &mut Value, id: &str) {
     }
 }
 
+/// The doc's `_id`, else one derived from its key: `_id:X` gives `X`, a video id itself.
+fn history_doc_id<'a>(k: &'a EntryKey, doc: &'a Value) -> &'a str {
+    match doc_id(doc) {
+        "" => k.id.strip_prefix("_id:").unwrap_or(&k.id),
+        id => id,
+    }
+}
+
 fn rebuild_history(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Value> {
     let mut local_ids: HashMap<&str, &str> = HashMap::new();
     for p in previous.docs.values() {
@@ -244,21 +259,20 @@ fn rebuild_history(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Va
     let kept: HashSet<&str> = own
         .iter()
         .filter(|(k, _)| !local_ids.contains_key(k.id.as_str()))
-        .map(|(_, d)| doc_id(d))
+        .map(|(k, d)| history_doc_id(k, d))
         .collect();
     let mut docs = BTreeMap::new();
-    for (k, doc) in own {
-        let mut doc = (*doc).clone();
+    // As in `rebuild_keyed`, a non-object doc cannot be a NeDB line.
+    for (k, doc) in own.iter().filter(|(_, d)| d.is_object()) {
         // Only the entry that owns the `videoId` key adopts the local `_id`;
         // duplicates (keyed by `_id`) keep theirs.
         let local = local_ids
             .get(k.id.as_str())
             .filter(|id| !kept.contains(*id));
-        if let Some(id) = local {
-            set_id(&mut doc, id);
-        }
+        let base = local.map_or_else(|| history_doc_id(k, doc), |id| *id);
         // Last line of defence: never overwrite another doc, rename instead.
-        let id = free_id(&docs, doc_id(&doc));
+        let id = free_id(&docs, base);
+        let mut doc = (*doc).clone();
         set_id(&mut doc, &id);
         docs.insert(id, doc);
     }
@@ -316,6 +330,8 @@ fn rebuild_parents(
         let mut children = kids.remove(k.id.as_str()).unwrap_or_default();
         sort_children(&mut children, prev.get(&k.id), new_order);
         let mut doc: Map<String, Value> = meta.as_object().cloned().unwrap_or_default();
+        // The key, not a foreign `_id`, names the doc (no overwrite on re-parse).
+        doc.insert("_id".into(), Value::String(k.id.clone()));
         // A non-array value left in the meta doc by `extract` is preserved as is.
         if !children.is_empty() || !doc.contains_key(children_field) {
             let items = children.into_iter().map(|(_, v)| v).collect();
@@ -572,7 +588,7 @@ mod tests {
             let mut e = Entries::new();
             e.insert(key(col, None, "k"), json!({"value":1}));
             let out = rebuild(kind, &e, &Datafile::default());
-            assert_eq!(out.docs["k"], json!({"value":1}));
+            assert_eq!(out.docs["k"], json!({"_id":"k","value":1}));
         }
     }
 
@@ -687,6 +703,80 @@ mod tests {
             json_key(&json!({"a": 1})),
             "json:015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
         );
+    }
+
+    #[test]
+    fn a_foreign_id_never_overwrites_another_doc() {
+        for (kind, col, other) in [
+            (
+                FileKind::SearchHistory,
+                Collection::SearchHistory,
+                json!({}),
+            ),
+            (FileKind::Settings, Collection::Settings, json!({})),
+            (
+                FileKind::Playlists,
+                Collection::Playlists,
+                json!({"videos":[]}),
+            ),
+            (
+                FileKind::Profiles,
+                Collection::Profiles,
+                json!({"subscriptions":[]}),
+            ),
+        ] {
+            let mut e = Entries::new();
+            let mut liar = other.clone();
+            liar["_id"] = json!("b");
+            e.insert(key(col, None, "a"), liar);
+            let mut b = other.clone();
+            b["_id"] = json!("b");
+            e.insert(key(col, None, "b"), b);
+            let out = rebuild(kind, &e, &Datafile::default());
+            assert_eq!(out.docs["a"]["_id"], "a", "{kind:?}");
+            assert_eq!(out.docs["b"]["_id"], "b", "{kind:?}");
+            let lines = crate::nedb::serialize(&out);
+            assert_eq!(parse(&lines).unwrap().docs.len(), 2, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn history_doc_without_id_is_named_from_its_key() {
+        let mut e = Entries::new();
+        e.insert(
+            key(Collection::History, None, "v1"),
+            json!({"videoId":"v1"}),
+        );
+        e.insert(key(Collection::History, None, "_id:X"), json!({"t":1}));
+        e.insert(
+            key(Collection::History, None, "_id:Y"),
+            json!({"_id":"","t":2}),
+        );
+        let out = rebuild(FileKind::History, &e, &Datafile::default());
+        let ids: Vec<_> = out
+            .docs
+            .iter()
+            .map(|(k, d)| (k.as_str(), d["_id"].clone()))
+            .collect();
+        assert_eq!(
+            ids,
+            [("X", json!("X")), ("Y", json!("Y")), ("v1", json!("v1"))]
+        );
+    }
+
+    #[test]
+    fn non_object_top_level_docs_are_not_written() {
+        for (kind, col) in [
+            (FileKind::History, Collection::History),
+            (FileKind::SearchHistory, Collection::SearchHistory),
+            (FileKind::Settings, Collection::Settings),
+        ] {
+            let mut e = Entries::new();
+            e.insert(key(col, None, "s"), json!("a string"));
+            e.insert(key(col, None, "o"), json!({"_id":"o"}));
+            let out = rebuild(kind, &e, &Datafile::default());
+            assert_eq!(out.docs.keys().collect::<Vec<_>>(), ["o"], "{kind:?}");
+        }
     }
 
     #[test]

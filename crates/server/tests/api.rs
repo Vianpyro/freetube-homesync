@@ -354,7 +354,16 @@ async fn valid_boundaries_are_accepted() {
 async fn malformed_bodies_are_400_not_422() {
     let a = app(&[]);
     let t = a.token("alice");
-    for body in ["not json", "{}", r#"{"client_version":1,"changes":[]}"#] {
+    let no_doc = push_body(vec![history("a")]).replace(r#""doc":{"title":"t"},"#, "");
+    let extra = push_body(vec![]).replace(r#""changes""#, r#""x":1,"changes""#);
+    assert!(!no_doc.contains(r#""doc""#) && extra.contains(r#""x":1"#));
+    for body in [
+        "not json",
+        "{}",
+        r#"{"client_version":1,"changes":[]}"#,
+        &no_doc,
+        &extra,
+    ] {
         let (s, v) = a.post(&t, body.into()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(error_code(&v), "invalid_request");

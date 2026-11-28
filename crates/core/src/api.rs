@@ -37,6 +37,7 @@ pub struct ServerInfo {
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct PushRequest {
     pub client_version: String,
     pub changes: Vec<Change>,
@@ -77,5 +78,13 @@ mod tests {
         let pull: PullResponse =
             serde_json::from_str(r#"{"changes":[],"next":0,"more":false}"#).unwrap();
         assert_eq!(pull.epoch, Uuid::nil());
+    }
+
+    #[test]
+    fn push_request_refuses_unknown_fields() {
+        let ok = r#"{"client_version":"1","changes":[]}"#;
+        assert!(serde_json::from_str::<PushRequest>(ok).is_ok());
+        let typo = r#"{"client_version":"1","changes":[],"chnages":[]}"#;
+        assert!(serde_json::from_str::<PushRequest>(typo).is_err());
     }
 }

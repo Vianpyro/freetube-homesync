@@ -16,6 +16,7 @@ pub enum Collection {
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct EntryKey {
     pub collection: Collection,
     pub parent: Option<String>,
