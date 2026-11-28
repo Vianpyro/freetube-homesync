@@ -5,10 +5,10 @@ cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
 # pwd -W gives the Windows path on Git Bash (Docker Desktop cannot mount /c/...); plain pwd elsewhere.
 root=$(pwd -W 2>/dev/null || pwd)
-# ftsync-rustup persists the clippy component (the base image does not ship it).
+# Cached after the first build; rebuilt only when dev.Dockerfile changes.
+docker build -q -t ftsync-dev -f scripts/dev.Dockerfile scripts >/dev/null
 exec docker run --rm \
   -v "$root:/w" -w /w \
   -v ftsync-registry:/usr/local/cargo/registry \
-  -v ftsync-rustup:/usr/local/rustup \
   -v ftsync-target:/w/target \
-  rust:1-bookworm sh -c 'rustup component add clippy >/dev/null 2>&1 || true; exec cargo "$@"' cargo "$@"
+  ftsync-dev cargo "$@"

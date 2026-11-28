@@ -34,7 +34,8 @@ pub fn parse(text: &str) -> Result<Datafile, NedbError> {
             let Some(Value::String(name)) = idx.get("fieldName") else {
                 return Err(NedbError::Corrupt { line });
             };
-            d.indexes.insert(name.clone(), obj["$$indexCreated"].clone());
+            d.indexes
+                .insert(name.clone(), obj["$$indexCreated"].clone());
         } else if let Some(Value::String(name)) = obj.get("$$indexRemoved") {
             d.indexes.remove(name);
         } else {
@@ -76,26 +77,43 @@ mod tests {
     }
     #[test]
     fn index_lines_survive_roundtrip() {
-        let text = "{\"$$indexCreated\":{\"fieldName\":\"videoId\",\"unique\":true}}\n{\"_id\":\"a\"}\n";
-        assert_eq!(parse(&serialize(&parse(text).unwrap())).unwrap(), parse(text).unwrap());
+        let text =
+            "{\"$$indexCreated\":{\"fieldName\":\"videoId\",\"unique\":true}}\n{\"_id\":\"a\"}\n";
+        assert_eq!(
+            parse(&serialize(&parse(text).unwrap())).unwrap(),
+            parse(text).unwrap()
+        );
         assert!(serialize(&parse(text).unwrap()).starts_with("{\"$$indexCreated\""));
     }
     #[test]
     fn index_removed_drops_index() {
-        let d = parse("{\"$$indexCreated\":{\"fieldName\":\"f\"}}\n{\"$$indexRemoved\":\"f\"}\n").unwrap();
+        let d = parse("{\"$$indexCreated\":{\"fieldName\":\"f\"}}\n{\"$$indexRemoved\":\"f\"}\n")
+            .unwrap();
         assert!(d.indexes.is_empty());
     }
     #[test]
     fn truncated_last_line_is_ignored() {
-        assert_eq!(parse("{\"_id\":\"a\"}\n{\"_id\":\"b\",\"ti").unwrap().docs.len(), 1);
+        assert_eq!(
+            parse("{\"_id\":\"a\"}\n{\"_id\":\"b\",\"ti")
+                .unwrap()
+                .docs
+                .len(),
+            1
+        );
     }
     #[test]
     fn corrupt_middle_line_is_an_error() {
-        assert_eq!(parse("{\"_id\":\"a\"}\nnot json\n{\"_id\":\"b\"}\n"), Err(NedbError::Corrupt { line: 2 }));
+        assert_eq!(
+            parse("{\"_id\":\"a\"}\nnot json\n{\"_id\":\"b\"}\n"),
+            Err(NedbError::Corrupt { line: 2 })
+        );
     }
     #[test]
     fn corrupt_last_line_with_newline_is_an_error() {
-        assert_eq!(parse("{\"_id\":\"a\"}\nnot json\n"), Err(NedbError::Corrupt { line: 2 }));
+        assert_eq!(
+            parse("{\"_id\":\"a\"}\nnot json\n"),
+            Err(NedbError::Corrupt { line: 2 })
+        );
     }
     #[test]
     fn doc_without_string_id_is_an_error() {

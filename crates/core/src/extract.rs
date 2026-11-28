@@ -30,7 +30,11 @@ fn subscription_id(sub: &Value) -> String {
 }
 
 fn key(collection: Collection, parent: Option<&str>, id: String) -> EntryKey {
-    EntryKey { collection, parent: parent.map(str::to_owned), id }
+    EntryKey {
+        collection,
+        parent: parent.map(str::to_owned),
+        id,
+    }
 }
 
 /// Splits a parent doc into (doc without `children`, child items).
@@ -72,7 +76,10 @@ pub fn extract(kind: FileKind, d: &Datafile) -> Entries {
                 }
             }
             FileKind::SearchHistory => {
-                out.insert(key(Collection::SearchHistory, None, id.clone()), doc.clone());
+                out.insert(
+                    key(Collection::SearchHistory, None, id.clone()),
+                    doc.clone(),
+                );
             }
         }
     }
@@ -107,7 +114,10 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
             for (_, doc) in own() {
                 let mut doc = doc.clone();
                 let local = str_field(&doc, "videoId").and_then(|v| {
-                    previous.docs.values().find(|p| str_field(p, "videoId") == Some(v))
+                    previous
+                        .docs
+                        .values()
+                        .find(|p| str_field(p, "videoId") == Some(v))
                 });
                 if let (Some(p), Some(obj)) = (local, doc.as_object_mut()) {
                     obj.insert("_id".into(), p["_id"].clone());
@@ -154,7 +164,10 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
             }
         }
     }
-    Datafile { docs, indexes: previous.indexes.clone() }
+    Datafile {
+        docs,
+        indexes: previous.indexes.clone(),
+    }
 }
 
 /// Playlist videos: numeric `timeAdded` (absent = 0), then item id.
@@ -166,10 +179,16 @@ fn playlist_order(_parent: &str, children: &mut Children, _prev: &PreviousOrder)
 /// Known subscriptions keep `previous` order; new ones follow, sorted by name then id.
 fn sub_order(parent: &str, children: &mut Children, prev: &PreviousOrder) {
     let known = prev.get(parent);
-    children.sort_by_key(|(id, v)| match known.and_then(|k| k.iter().position(|x| x == id)) {
-        Some(p) => (p, String::new(), String::new()),
-        None => (usize::MAX, str_field(v, "name").unwrap_or_default().to_owned(), id.clone()),
-    });
+    children.sort_by_key(
+        |(id, v)| match known.and_then(|k| k.iter().position(|x| x == id)) {
+            Some(p) => (p, String::new(), String::new()),
+            None => (
+                usize::MAX,
+                str_field(v, "name").unwrap_or_default().to_owned(),
+                id.clone(),
+            ),
+        },
+    );
 }
 
 fn rebuild_parents<'a>(
@@ -208,13 +227,18 @@ mod tests {
     use serde_json::json;
 
     fn key(collection: Collection, parent: Option<&str>, id: &str) -> EntryKey {
-        EntryKey { collection, parent: parent.map(str::to_owned), id: id.to_owned() }
+        EntryKey {
+            collection,
+            parent: parent.map(str::to_owned),
+            id: id.to_owned(),
+        }
     }
 
     fn df(docs: &[Value]) -> Datafile {
         let mut d = Datafile::default();
         for doc in docs {
-            d.docs.insert(doc["_id"].as_str().unwrap().to_owned(), doc.clone());
+            d.docs
+                .insert(doc["_id"].as_str().unwrap().to_owned(), doc.clone());
         }
         d
     }
@@ -225,9 +249,11 @@ mod tests {
                 json!({"_id":"h1","videoId":"v1","title":"A","watchProgress":12.5,"timeWatched":1700000000000_i64,"lengthSeconds":300}),
                 json!({"_id":"h2","videoId":"v2","title":"B","watchProgress":0,"timeWatched":1700000100000_i64}),
             ]),
-            FileKind::Playlists => df(&[json!({"_id":"p1","playlistName":"Fav","protected":false,"videos":[
+            FileKind::Playlists => df(&[
+                json!({"_id":"p1","playlistName":"Fav","protected":false,"videos":[
                 {"videoId":"v1","title":"A","timeAdded":1000,"playlistItemId":"i1"},
-                {"videoId":"v2","title":"B","timeAdded":2000,"playlistItemId":"i2"}]})]),
+                {"videoId":"v2","title":"B","timeAdded":2000,"playlistItemId":"i2"}]}),
+            ]),
             FileKind::Profiles => df(&[json!({"_id":"allChannels","name":"All","subscriptions":[
                 {"id":"c2","name":"Zed","thumbnail":"z.png"},
                 {"id":"c1","name":"Alpha","thumbnail":"a.png"}]})]),
@@ -236,7 +262,9 @@ mod tests {
                 json!({"_id":"proxyPort","value":"9050"}),
                 json!({"_id":"bounds","value":{"x":1,"y":2}}),
             ]),
-            FileKind::SearchHistory => df(&[json!({"_id":"cats","lastUpdatedAt":1700000000000_i64})]),
+            FileKind::SearchHistory => {
+                df(&[json!({"_id":"cats","lastUpdatedAt":1700000000000_i64})])
+            }
         }
     }
 
@@ -262,13 +290,19 @@ mod tests {
         );
         let out = rebuild(FileKind::History, &e, &previous);
         assert_eq!(out.docs.len(), 1);
-        assert_eq!(out.docs["L"], json!({"_id":"L","videoId":"v1","watchProgress":42}));
+        assert_eq!(
+            out.docs["L"],
+            json!({"_id":"L","videoId":"v1","watchProgress":42})
+        );
     }
 
     #[test]
     fn playlist_items_sorted_by_time_added_and_orphans_dropped() {
         let mut e = Entries::new();
-        e.insert(key(Collection::Playlists, None, "p"), json!({"_id":"p","playlistName":"x"}));
+        e.insert(
+            key(Collection::Playlists, None, "p"),
+            json!({"_id":"p","playlistName":"x"}),
+        );
         for (id, t) in [("b", Some(5)), ("a", Some(5)), ("z", None), ("c", Some(1))] {
             let mut v = json!({"playlistItemId": id});
             if let Some(t) = t {
@@ -296,7 +330,13 @@ mod tests {
         let previous = df(&[json!({"_id":"P","subscriptions":[{"id":"c2"},{"id":"c1"}]})]);
         let mut e = Entries::new();
         e.insert(key(Collection::Profiles, None, "P"), json!({"_id":"P"}));
-        for (id, name) in [("c1", "A"), ("n2", "Beta"), ("c2", "B"), ("n1", "Beta"), ("orphan", "Q")] {
+        for (id, name) in [
+            ("c1", "A"),
+            ("n2", "Beta"),
+            ("c2", "B"),
+            ("n1", "Beta"),
+            ("orphan", "Q"),
+        ] {
             let parent = if id == "orphan" { "nope" } else { "P" };
             e.insert(
                 key(Collection::Subscriptions, Some(parent), id),
