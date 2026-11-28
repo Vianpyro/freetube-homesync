@@ -75,11 +75,11 @@ pub enum Os { Windows, MacOs, Linux }
 ```
 Défauts : `poll_secs = 30`. Candidats : Windows `%APPDATA%\FreeTube` ; macOS `~/Library/Application Support/FreeTube` ; Linux `~/.config/FreeTube` puis `~/.var/app/io.freetubeapp.FreeTube/config/FreeTube`. `data_dir` dans la config prime sur les candidats. `server_url` doit commencer par `https://` (sinon `ConfigError`), sauf `http://127.0.0.1` / `http://localhost` (tests, serveur local).
 
-- [ ] **Step 1: Tests (`config.rs`)** : `defaults_when_empty`, `unknown_key_is_an_error` (faute de frappe → erreur, pas ignorée), `server_url_must_be_https_except_loopback`, `candidates_per_os` (valeurs exactes ci-dessus), `missing_file_gives_defaults`.
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-client` → FAIL.
-- [ ] **Step 3:** Implémenter (serde `deny_unknown_fields`).
-- [ ] **Step 4:** PASS ; clippy ; portes.
-- [ ] **Step 5:** `git commit -m "feat(client): config file and FreeTube data dir candidates"`
+- [x] **Step 1: Tests (`config.rs`)** : `defaults_when_empty`, `unknown_key_is_an_error` (faute de frappe → erreur, pas ignorée), `server_url_must_be_https_except_loopback`, `candidates_per_os` (valeurs exactes ci-dessus), `missing_file_gives_defaults`.
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-client` → FAIL.
+- [x] **Step 3:** Implémenter (serde `deny_unknown_fields`).
+- [x] **Step 4:** PASS ; clippy ; portes.
+- [x] **Step 5:** `git commit -m "feat(client): config file and FreeTube data dir candidates"`
 
 ---
 
