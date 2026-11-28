@@ -18,8 +18,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use ftsync_core::Change;
 use ftsync_core::api::{
-    API_VERSION, MAX_CHANGES_PER_PUSH, MAX_PULL_LIMIT, PullResponse, PushRequest, PushResponse,
-    ServerInfo,
+    API_VERSION, MAX_CHANGES_PER_PUSH, MAX_DOC_BYTES, MAX_KEY_CHARS, MAX_PULL_LIMIT, PullResponse,
+    PushRequest, PushResponse, ServerInfo,
 };
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use http_body_util::LengthLimitError;
@@ -313,6 +313,11 @@ async fn server_info(State(s): State<AppState>) -> Json<ServerInfo> {
         client_id: s.cfg.client_id.clone(),
         api_version: API_VERSION,
         epoch: s.epoch,
+        max_body_bytes: s.cfg.max_body_bytes,
+        max_changes_per_push: MAX_CHANGES_PER_PUSH,
+        max_pull_limit: MAX_PULL_LIMIT,
+        max_key_chars: MAX_KEY_CHARS,
+        max_doc_bytes: MAX_DOC_BYTES,
     })
 }
 

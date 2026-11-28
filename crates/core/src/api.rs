@@ -23,6 +23,17 @@ pub struct ServerInfo {
     /// crash), so the client resets its cursor to 0 and redoes a first-sync-style union.
     #[serde(default)]
     pub epoch: Uuid,
+    /// The server's limits, so the client can split pushes and pulls to fit.
+    #[serde(default)]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub max_changes_per_push: usize,
+    #[serde(default)]
+    pub max_pull_limit: usize,
+    #[serde(default)]
+    pub max_key_chars: usize,
+    #[serde(default)]
+    pub max_doc_bytes: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -33,6 +44,8 @@ pub struct PushRequest {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct PushResponse {
+    /// The user's counter after this push. Not a pull cursor: changes from other devices
+    /// below it may not have been pulled yet; keep using `PullResponse::next`.
     pub seq: i64,
     pub superseded: Vec<Change>,
     /// Ids of the changes refused by `Change::is_valid`; every other change was applied.
@@ -48,4 +61,21 @@ pub struct PullResponse {
     /// Same as `ServerInfo::epoch`.
     #[serde(default)]
     pub epoch: Uuid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_from_an_older_server_still_parse() {
+        let info: ServerInfo =
+            serde_json::from_str(r#"{"issuer":"i","client_id":"c","api_version":1}"#).unwrap();
+        assert_eq!((info.epoch, info.max_body_bytes), (Uuid::nil(), 0));
+        let push: PushResponse = serde_json::from_str(r#"{"seq":1,"superseded":[]}"#).unwrap();
+        assert!(push.rejected.is_empty());
+        let pull: PullResponse =
+            serde_json::from_str(r#"{"changes":[],"next":0,"more":false}"#).unwrap();
+        assert_eq!(pull.epoch, Uuid::nil());
+    }
 }

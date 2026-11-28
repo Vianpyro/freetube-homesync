@@ -78,6 +78,37 @@ pub fn diff(base: &Entries, current: &Entries) -> Vec<(EntryKey, Option<Value>)>
     out
 }
 
+/// First sync: one change per local entry, all with `changed_at = 0` so the server's version
+/// wins every conflict; the client then applies the returned `superseded` to its files.
+pub fn first_sync_changes(local: &Entries, device_id: Uuid) -> Vec<Change> {
+    local
+        .iter()
+        .map(|(k, v)| new_change(k.clone(), Some(v.clone()), device_id, 0))
+        .collect()
+}
+
+/// Normal cycle: the output of [`diff`] as changes stamped `changed_at` (ms since the epoch,
+/// the time of the local edit) by `device_id`; `None` docs are deletions.
+pub fn changes_from_diff(
+    diff: Vec<(EntryKey, Option<Value>)>,
+    device_id: Uuid,
+    changed_at: i64,
+) -> Vec<Change> {
+    diff.into_iter()
+        .map(|(key, doc)| new_change(key, doc, device_id, changed_at))
+        .collect()
+}
+
+fn new_change(key: EntryKey, doc: Option<Value>, device_id: Uuid, changed_at: i64) -> Change {
+    Change {
+        id: Uuid::new_v4(),
+        key,
+        doc,
+        changed_at,
+        device_id,
+    }
+}
+
 pub fn apply_pulled(entries: &mut Entries, changes: &[Change]) {
     for c in changes {
         match &c.doc {
@@ -303,6 +334,43 @@ mod tests {
 
     fn deleting(c: Collection, n: usize) -> Vec<(EntryKey, Option<Value>)> {
         (0..n).map(|i| (key(c, &i.to_string()), None)).collect()
+    }
+
+    #[test]
+    fn first_sync_sends_every_entry_with_the_oldest_timestamp() {
+        let (a, b) = (key(Collection::History, "a"), key(Collection::History, "b"));
+        let local: Entries = [(a.clone(), json!(1)), (b.clone(), json!(2))].into();
+        let dev = Uuid::from_u128(7);
+        let out = first_sync_changes(&local, dev);
+        let shape: Vec<_> = out
+            .iter()
+            .map(|c| (c.key.clone(), c.doc.clone(), c.changed_at, c.device_id))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(a, Some(json!(1)), 0, dev), (b, Some(json!(2)), 0, dev)]
+        );
+        assert_ne!(out[0].id, out[1].id);
+    }
+
+    #[test]
+    fn changes_from_diff_keeps_keys_docs_and_deletions() {
+        let (a, b) = (key(Collection::History, "a"), key(Collection::History, "b"));
+        let dev = Uuid::from_u128(7);
+        let out = changes_from_diff(
+            vec![(a.clone(), Some(json!(1))), (b.clone(), None)],
+            dev,
+            42,
+        );
+        let shape: Vec<_> = out
+            .iter()
+            .map(|c| (c.key.clone(), c.doc.clone(), c.changed_at, c.device_id))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(a, Some(json!(1)), 42, dev), (b, None, 42, dev)]
+        );
+        assert_ne!(out[0].id, out[1].id);
     }
 
     #[test]

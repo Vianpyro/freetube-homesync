@@ -655,15 +655,8 @@ mod tests {
     fn every_entry_extracted_from_edge_data_is_a_valid_change() {
         for (kind, d) in edge_files() {
             let e = extract(kind, &d);
-            for (k, doc) in &e {
-                let c = crate::merge::Change {
-                    id: uuid::Uuid::from_u128(1),
-                    key: k.clone(),
-                    doc: Some(doc.clone()),
-                    changed_at: 0,
-                    device_id: uuid::Uuid::from_u128(2),
-                };
-                assert!(c.is_valid(), "{kind:?} {k:?}");
+            for c in crate::merge::first_sync_changes(&e, uuid::Uuid::from_u128(2)) {
+                assert!(c.is_valid(), "{kind:?} {:?}", c.key);
             }
             assert_eq!(extract(kind, &rebuild(kind, &e, &d)), e, "{kind:?}");
         }

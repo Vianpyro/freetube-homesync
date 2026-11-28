@@ -131,7 +131,7 @@ fn error_code(v: &Value) -> &str {
 
 #[tokio::test]
 async fn healthz_and_config_are_anonymous() {
-    let a = app(&[]);
+    let a = app(&[("FTSYNC_MAX_BODY_BYTES", "1234")]);
     let (s, v) = a.get("/healthz", None).await;
     assert_eq!((s, v), (StatusCode::OK, Value::String("ok".into())));
     let (s, mut v) = a.get("/v1/config", None).await;
@@ -140,7 +140,11 @@ async fn healthz_and_config_are_anonymous() {
     assert_ne!(epoch, json!(uuid::Uuid::nil()));
     assert_eq!(
         v,
-        json!({"issuer": ISS, "client_id": AUD, "api_version": 1})
+        json!({
+            "issuer": ISS, "client_id": AUD, "api_version": 1,
+            "max_body_bytes": 1234, "max_changes_per_push": 5000, "max_pull_limit": 5000,
+            "max_key_chars": 2048, "max_doc_bytes": 65536,
+        })
     );
 }
 

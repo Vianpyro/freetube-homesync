@@ -8,4 +8,6 @@ pub mod api;
 pub mod merge;
 
 pub use api::{API_VERSION, PullResponse, PushRequest, PushResponse, ServerInfo};
-pub use merge::{Change, Versioned, apply_pulled, diff, mass_deletions};
+pub use merge::{
+    Change, Versioned, apply_pulled, changes_from_diff, diff, first_sync_changes, mass_deletions,
+};
