@@ -1,0 +1,240 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+use ftsync_core::merge::Change;
+use ftsync_core::model::{Collection, Entries, EntryKey};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const VERSION: u32 = 1;
+const FILE: &str = "state.json";
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct State {
+    pub version: u32,
+    pub device_id: Uuid,
+    pub cursor: i64,
+    pub epoch: Option<Uuid>,
+    pub first_sync_done: bool,
+    /// Remote changes not yet written to FreeTube's files (latest per key).
+    #[serde(with = "pairs")]
+    pub pending: BTreeMap<EntryKey, Change>,
+    /// Rejected changes: shown by `status`, never sent again.
+    pub held: Vec<Change>,
+    /// Collections flagged by the mass-deletion guard.
+    pub blocked: Vec<Collection>,
+    pub allow_deletions_once: bool,
+}
+
+impl State {
+    fn fresh() -> Self {
+        Self {
+            version: VERSION,
+            device_id: Uuid::new_v4(),
+            cursor: 0,
+            epoch: None,
+            first_sync_done: false,
+            pending: BTreeMap::new(),
+            held: Vec::new(),
+            blocked: Vec::new(),
+            allow_deletions_once: false,
+        }
+    }
+}
+
+/// Maps with non-string keys travel as `[[key, value], ...]`.
+mod pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        map: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map)
+    }
+
+    pub fn deserialize<
+        'de,
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    >(
+        d: D,
+    ) -> Result<BTreeMap<K, V>, D::Error> {
+        Vec::<(K, V)>::deserialize(d).map(|v| v.into_iter().collect())
+    }
+}
+
+/// The whole persisted document: state and base in one file, so one rename commits both.
+#[derive(Serialize, Deserialize)]
+struct OnDisk {
+    #[serde(flatten)]
+    state: State,
+    #[serde(with = "pairs")]
+    base: Entries,
+}
+
+/// Carries no document content: states hold the user's data.
+#[derive(thiserror::Error, Debug)]
+pub enum StateError {
+    #[error("unsupported state version {0}")]
+    UnknownVersion(u32),
+    #[error("state file is corrupt")]
+    Corrupt,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+}
+
+impl Store {
+    /// An absent file is a fresh state; an unreadable or unknown one is an error, never a reset.
+    pub fn load(&self) -> Result<(State, Entries), StateError> {
+        let text = match fs::read_to_string(self.dir.join(FILE)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((State::fresh(), Entries::new()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let disk: OnDisk = serde_json::from_str(&text).map_err(|_| StateError::Corrupt)?;
+        if disk.state.version != VERSION {
+            return Err(StateError::UnknownVersion(disk.state.version));
+        }
+        Ok((disk.state, disk.base))
+    }
+
+    pub fn save(&self, state: &State, base: &Entries) -> Result<(), StateError> {
+        fs::create_dir_all(&self.dir)?;
+        let json = serde_json::to_vec(&OnDisk {
+            state: state.clone(),
+            base: base.clone(),
+        })
+        .map_err(|_| StateError::Corrupt)?;
+        let tmp = self.dir.join(format!("{FILE}.tmp"));
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, self.dir.join(FILE))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key(id: &str) -> EntryKey {
+        EntryKey {
+            collection: Collection::Profiles,
+            parent: Some("p".into()),
+            id: id.into(),
+        }
+    }
+
+    fn change(id: &str, doc: Option<serde_json::Value>) -> Change {
+        Change {
+            id: Uuid::new_v4(),
+            key: key(id),
+            doc,
+            changed_at: 7,
+            device_id: Uuid::new_v4(),
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store {
+            dir: t.path().join("nested"),
+        };
+        (t, s)
+    }
+
+    #[test]
+    fn fresh_state_has_random_device_id_and_empty_base() {
+        let (_t, a) = store();
+        let (_u, b) = store();
+        let (sa, base) = a.load().unwrap();
+        let (sb, _) = b.load().unwrap();
+        assert!(base.is_empty());
+        assert_ne!(sa.device_id, sb.device_id);
+        assert_eq!(
+            State {
+                device_id: sb.device_id,
+                ..sa
+            },
+            sb,
+        );
+        assert_eq!(sb.version, 1);
+        assert_eq!(sb.cursor, 0);
+        assert!(sb.epoch.is_none() && !sb.first_sync_done && !sb.allow_deletions_once);
+        assert!(sb.pending.is_empty() && sb.held.is_empty() && sb.blocked.is_empty());
+    }
+
+    #[test]
+    fn save_then_load_roundtrips() {
+        let (_t, s) = store();
+        let (mut st, _) = s.load().unwrap();
+        st.cursor = 42;
+        st.epoch = Some(Uuid::new_v4());
+        st.first_sync_done = true;
+        st.allow_deletions_once = true;
+        st.pending
+            .insert(key("a"), change("a", Some(json!({"x": 1}))));
+        st.held.push(change("h", Some(json!({"y": 2}))));
+        st.blocked.push(Collection::Profiles);
+        let mut base = Entries::new();
+        base.insert(key("b"), json!({"z": [1, 2]}));
+        s.save(&st, &base).unwrap();
+        assert_eq!(s.load().unwrap(), (st, base));
+    }
+
+    #[test]
+    fn pending_with_null_doc_roundtrips() {
+        let (_t, s) = store();
+        let (mut st, base) = s.load().unwrap();
+        st.pending.insert(key("a"), change("a", None));
+        s.save(&st, &base).unwrap();
+        let (loaded, _) = s.load().unwrap();
+        assert_eq!(loaded.pending[&key("a")].doc, None);
+    }
+
+    #[test]
+    fn unknown_version_is_an_error() {
+        let (_t, s) = store();
+        let (mut st, base) = s.load().unwrap();
+        st.version = 2;
+        s.save(&st, &base).unwrap();
+        assert!(matches!(s.load(), Err(StateError::UnknownVersion(2))));
+    }
+
+    #[test]
+    fn corrupt_file_is_an_error_not_a_reset() {
+        let (_t, s) = store();
+        fs::create_dir_all(&s.dir).unwrap();
+        fs::write(s.dir.join(FILE), "{ not json").unwrap();
+        assert!(matches!(s.load(), Err(StateError::Corrupt)));
+        assert_eq!(fs::read_to_string(s.dir.join(FILE)).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn no_temp_files_left() {
+        let (_t, s) = store();
+        let (st, base) = s.load().unwrap();
+        s.save(&st, &base).unwrap();
+        s.save(&st, &base).unwrap();
+        let names: Vec<_> = fs::read_dir(&s.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(FILE)]);
+    }
+}
