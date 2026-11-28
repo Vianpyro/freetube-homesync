@@ -1,7 +1,8 @@
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use ftsync_core::{Change, EntryKey, Versioned};
+use ftsync_core::{Change, Collection, EntryKey, Versioned};
 use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
 
@@ -54,18 +55,22 @@ fn change_from_row(row: &rusqlite::Row) -> rusqlite::Result<Change> {
     Ok(Change {
         id: parse_uuid(row, 6)?,
         key: EntryKey {
-            collection: serde_json::from_str(&format!("\"{}\"", row.get::<_, String>(0)?))
-                .map_err(|e| conversion(0, e))?,
+            collection: parse_collection(row)?,
             parent: Some(parent).filter(|p| !p.is_empty()),
             id: row.get(2)?,
         },
-        doc: doc
-            .map(|d| serde_json::from_str(&d))
-            .transpose()
-            .map_err(|e| conversion(3, e))?,
+        doc: doc.map(|d| parse_doc(&d)).transpose()?,
         changed_at: row.get(4)?,
         device_id: parse_uuid(row, 5)?,
     })
+}
+
+fn parse_collection(row: &rusqlite::Row) -> rusqlite::Result<Collection> {
+    serde_json::from_value(serde_json::Value::String(row.get(0)?)).map_err(|e| conversion(0, e))
+}
+
+fn parse_doc(text: &str) -> rusqlite::Result<serde_json::Value> {
+    serde_json::from_str(text).map_err(|e| conversion(3, e))
 }
 
 fn parse_uuid(row: &rusqlite::Row, idx: usize) -> rusqlite::Result<Uuid> {
@@ -74,50 +79,103 @@ fn parse_uuid(row: &rusqlite::Row, idx: usize) -> rusqlite::Result<Uuid> {
         .map_err(|e| conversion(idx, e))
 }
 
-/// Applies one change; returns the winning row when it lost, `None` when applied or already seen.
+/// Applies one change; true when it lost or was replayed, so its key may need reporting.
 fn apply(
     tx: &rusqlite::Transaction,
     user: i64,
     c: &Change,
     now_ms: i64,
     seq: &mut i64,
-) -> rusqlite::Result<Option<Change>> {
+) -> rusqlite::Result<bool> {
     let fresh = tx.execute(
         "INSERT OR IGNORE INTO seen (user_id, change_id) VALUES (?1, ?2)",
         rusqlite::params![user, c.id.to_string()],
     )?;
     if fresh == 0 {
-        return Ok(None);
+        return Ok(true);
     }
     let incoming = Change {
         changed_at: c.changed_at.min(now_ms),
         ..c.clone()
     };
-    match current(tx, user, &c.key)? {
-        Some(cur) if !incoming.beats(&versioned(&cur)) => Ok(Some(cur)),
-        _ => {
-            *seq += 1;
-            write_state(tx, user, &incoming, incoming.changed_at, *seq)?;
-            Ok(None)
-        }
+    let lost = current(tx, user, &c.key)?.is_some_and(|cur| !incoming.beats(&versioned(&cur)));
+    if !lost {
+        *seq += 1;
+        write_state(tx, user, &incoming, incoming.changed_at, *seq)?;
     }
+    Ok(lost)
 }
 
-fn within_quota(tx: &rusqlite::Transaction, user: i64, quota: usize) -> rusqlite::Result<bool> {
-    let rows: i64 = tx.query_row(
+/// Final winning rows of `contested` keys, except those written by this very batch.
+fn superseded_rows(
+    tx: &rusqlite::Transaction,
+    user: i64,
+    changes: &[Change],
+    contested: &BTreeSet<&EntryKey>,
+) -> rusqlite::Result<Vec<Change>> {
+    let ids: HashSet<Uuid> = changes.iter().map(|c| c.id).collect();
+    let mut out = Vec::new();
+    for key in contested {
+        out.extend(current(tx, user, key)?.filter(|w| !ids.contains(&w.id)));
+    }
+    Ok(out)
+}
+
+fn load_seq(tx: &rusqlite::Transaction, user: i64) -> rusqlite::Result<i64> {
+    tx.execute(
+        "INSERT OR IGNORE INTO counters (user_id, seq) VALUES (?1, 0)",
+        [user],
+    )?;
+    tx.query_row("SELECT seq FROM counters WHERE user_id = ?1", [user], |r| {
+        r.get(0)
+    })
+}
+
+fn apply_batch(
+    tx: &rusqlite::Transaction,
+    user: i64,
+    changes: &[Change],
+    now_ms: i64,
+    quota: usize,
+) -> Result<PushOutcome, StoreError> {
+    let mut seq = load_seq(tx, user)?;
+    let before = row_count(tx, user)?;
+    let mut contested = BTreeSet::new();
+    for c in changes {
+        if apply(tx, user, c, now_ms, &mut seq)? {
+            contested.insert(&c.key);
+        }
+    }
+    let superseded = superseded_rows(tx, user, changes, &contested)?;
+    tx.execute(
+        "UPDATE counters SET seq = ?2 WHERE user_id = ?1",
+        [user, seq],
+    )?;
+    if over_quota(before, row_count(tx, user)?, quota) {
+        return Err(StoreError::QuotaExceeded);
+    }
+    Ok(PushOutcome { seq, superseded })
+}
+
+fn row_count(tx: &rusqlite::Transaction, user: i64) -> rusqlite::Result<usize> {
+    let n: i64 = tx.query_row(
         "SELECT COUNT(*) FROM state WHERE user_id = ?1",
         [user],
         |r| r.get(0),
     )?;
-    Ok(usize::try_from(rows).is_ok_and(|n| n <= quota))
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-fn collection_name(key: &EntryKey) -> String {
+/// Only growth past the quota is refused, so a user over a lowered quota can still update or delete.
+fn over_quota(before: usize, after: usize, quota: usize) -> bool {
+    after > before && after > quota
+}
+
+fn collection_name(key: &EntryKey) -> rusqlite::Result<String> {
     // Collection serializes to a plain string; its serde name is the stored form.
     serde_json::to_value(key.collection)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
+        .and_then(serde_json::from_value)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
 fn current(
@@ -132,7 +190,7 @@ fn current(
         ),
         rusqlite::params![
             user,
-            collection_name(key),
+            collection_name(key)?,
             key.parent.as_deref().unwrap_or(""),
             key.id
         ],
@@ -155,7 +213,7 @@ fn write_state(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             user,
-            collection_name(&c.key),
+            collection_name(&c.key)?,
             c.key.parent.as_deref().unwrap_or(""),
             c.key.id,
             doc,
@@ -216,27 +274,9 @@ impl Store {
         let mut conn = self.lock();
         // Dropped without commit on any early return, which rolls the whole batch back.
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO counters (user_id, seq) VALUES (?1, 0)",
-            [user],
-        )?;
-        let mut seq: i64 =
-            tx.query_row("SELECT seq FROM counters WHERE user_id = ?1", [user], |r| {
-                r.get(0)
-            })?;
-        let mut superseded = Vec::new();
-        for c in changes {
-            superseded.extend(apply(&tx, user, c, now_ms, &mut seq)?);
-        }
-        tx.execute(
-            "UPDATE counters SET seq = ?2 WHERE user_id = ?1",
-            [user, seq],
-        )?;
-        if !within_quota(&tx, user, quota)? {
-            return Err(StoreError::QuotaExceeded);
-        }
+        let outcome = apply_batch(&tx, user, changes, now_ms, quota)?;
         tx.commit()?;
-        Ok(PushOutcome { seq, superseded })
+        Ok(outcome)
     }
 
     pub fn pull(&self, user: i64, since: i64, limit: usize) -> Result<PullPage, StoreError> {
@@ -273,7 +313,6 @@ fn versioned(c: &Change) -> Versioned {
 
 #[cfg(test)]
 mod tests {
-    use ftsync_core::Collection;
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -439,6 +478,78 @@ mod tests {
         c.key.collection = Collection::PlaylistItems;
         c.key.parent = Some("pl".into());
         s.push(u, std::slice::from_ref(&c), NOW, 100).unwrap();
+        assert_eq!(s.pull(u, 0, 10).unwrap().changes, vec![c]);
+    }
+
+    #[test]
+    fn replayed_losing_change_still_reports_the_winner() {
+        let (s, u) = store();
+        let w = change(1, "a", Some(json!("w")), 20, 1);
+        s.push(u, std::slice::from_ref(&w), NOW, 100).unwrap();
+        let l = [change(2, "a", Some(json!("l")), 10, 2)];
+        for _ in 0..2 {
+            let out = s.push(u, &l, NOW, 100).unwrap();
+            assert_eq!(out.superseded, vec![w.clone()]);
+            assert_eq!(out.seq, 1);
+        }
+    }
+
+    #[test]
+    fn superseded_ignores_rows_written_by_the_same_batch() {
+        let (s, u) = store();
+        s.push(u, &[change(1, "a", Some(json!("c")), 7, 1)], NOW, 100)
+            .unwrap();
+        let batch = [
+            change(2, "a", Some(json!("b")), 5, 1),
+            change(3, "a", Some(json!("a")), 10, 1),
+        ];
+        assert!(s.push(u, &batch, NOW, 100).unwrap().superseded.is_empty());
+    }
+
+    #[test]
+    fn two_losers_on_one_key_report_one_winner() {
+        let (s, u) = store();
+        let w = change(1, "a", Some(json!("w")), 20, 1);
+        s.push(u, std::slice::from_ref(&w), NOW, 100).unwrap();
+        let batch = [
+            change(2, "a", Some(json!(2)), 5, 1),
+            change(3, "a", Some(json!(3)), 6, 1),
+        ];
+        assert_eq!(s.push(u, &batch, NOW, 100).unwrap().superseded, vec![w]);
+    }
+
+    #[test]
+    fn replayed_winner_is_not_reported_as_superseded() {
+        let (s, u) = store();
+        let w = [change(1, "a", Some(json!("w")), 20, 1)];
+        s.push(u, &w, NOW, 100).unwrap();
+        assert!(s.push(u, &w, NOW, 100).unwrap().superseded.is_empty());
+    }
+
+    #[test]
+    fn over_quota_user_can_still_update_but_not_grow() {
+        let (s, u) = store();
+        let batch = [
+            change(1, "a", Some(json!(1)), 10, 1),
+            change(2, "b", Some(json!(2)), 10, 1),
+        ];
+        s.push(u, &batch, NOW, 100).unwrap();
+        let tomb = change(3, "a", None, 20, 1);
+        assert_eq!(s.push(u, &[tomb], NOW, 1).unwrap().seq, 3);
+        let grow = change(4, "c", Some(json!(3)), 10, 1);
+        assert!(matches!(
+            s.push(u, &[grow], NOW, 1),
+            Err(StoreError::QuotaExceeded)
+        ));
+    }
+
+    #[test]
+    fn duplicate_change_id_in_a_batch_is_applied_once() {
+        let (s, u) = store();
+        let c = change(1, "a", Some(json!(1)), 10, 1);
+        let out = s.push(u, &[c.clone(), c.clone()], NOW, 100).unwrap();
+        assert_eq!(out.seq, 1);
+        assert!(out.superseded.is_empty());
         assert_eq!(s.pull(u, 0, 10).unwrap().changes, vec![c]);
     }
 
