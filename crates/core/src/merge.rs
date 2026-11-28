@@ -1,0 +1,216 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::model::{Collection, Entries, EntryKey};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Change {
+    pub id: Uuid,
+    pub key: EntryKey,
+    pub doc: Option<Value>,
+    pub changed_at: i64,
+    pub device_id: Uuid,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Versioned {
+    pub doc: Option<Value>,
+    pub changed_at: i64,
+    pub device_id: Uuid,
+}
+
+impl Change {
+    /// Last-write-wins: later `changed_at` wins, `device_id` breaks ties.
+    pub fn beats(&self, current: &Versioned) -> bool {
+        (self.changed_at, self.device_id) > (current.changed_at, current.device_id)
+    }
+}
+
+/// Entries added, changed (`Some`) or removed (`None`) between `base` and `current`, in key order.
+pub fn diff(base: &Entries, current: &Entries) -> Vec<(EntryKey, Option<Value>)> {
+    let mut out: Vec<_> = current
+        .iter()
+        .filter(|(k, v)| base.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .chain(
+            base.keys()
+                .filter(|k| !current.contains_key(*k))
+                .map(|k| (k.clone(), None)),
+        )
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn apply_pulled(entries: &mut Entries, changes: &[Change]) {
+    for c in changes {
+        match &c.doc {
+            Some(doc) => entries.insert(c.key.clone(), doc.clone()),
+            None => entries.remove(&c.key),
+        };
+    }
+}
+
+/// Collections with at least `min_entries` in `base` whose deletions exceed `max_ratio` of them.
+pub fn mass_deletions(
+    base: &Entries,
+    diff: &[(EntryKey, Option<Value>)],
+    min_entries: usize,
+    max_ratio: f64,
+) -> Vec<Collection> {
+    let count = |it: &mut dyn Iterator<Item = Collection>| {
+        it.fold(BTreeMap::new(), |mut m, c| {
+            *m.entry(c).or_insert(0usize) += 1;
+            m
+        })
+    };
+    let totals = count(&mut base.keys().map(|k| k.collection));
+    let deleted = count(
+        &mut diff
+            .iter()
+            .filter(|(_, d)| d.is_none())
+            .map(|(k, _)| k.collection),
+    );
+    totals
+        .into_iter()
+        .filter(|(c, n)| {
+            let d = deleted.get(c).copied().unwrap_or(0);
+            *n >= min_entries && d as f64 / *n as f64 > max_ratio
+        })
+        .map(|(c, _)| c)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Collection, Entries, EntryKey};
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    fn key(c: Collection, id: &str) -> EntryKey {
+        EntryKey {
+            collection: c,
+            parent: None,
+            id: id.into(),
+        }
+    }
+
+    fn change(doc: Option<Value>, at: i64, dev: u128) -> Change {
+        Change {
+            id: Uuid::from_u128(1),
+            key: key(Collection::History, "a"),
+            doc,
+            changed_at: at,
+            device_id: Uuid::from_u128(dev),
+        }
+    }
+
+    fn versioned(at: i64, dev: u128) -> Versioned {
+        Versioned {
+            doc: None,
+            changed_at: at,
+            device_id: Uuid::from_u128(dev),
+        }
+    }
+
+    #[test]
+    fn later_change_beats_and_device_id_breaks_ties() {
+        let c = change(None, 10, 5);
+        assert!(c.beats(&versioned(9, 9)));
+        assert!(!c.beats(&versioned(11, 1)));
+        assert!(c.beats(&versioned(10, 4)));
+        assert!(!c.beats(&versioned(10, 6)));
+        assert!(!c.beats(&versioned(10, 5)));
+    }
+
+    #[test]
+    fn diff_reports_added_changed_deleted_only() {
+        let (a, b, c, d) = (
+            key(Collection::History, "a"),
+            key(Collection::History, "b"),
+            key(Collection::History, "c"),
+            key(Collection::History, "d"),
+        );
+        let base: Entries = [
+            (a.clone(), json!(1)),
+            (b.clone(), json!(2)),
+            (c.clone(), json!(3)),
+        ]
+        .into();
+        let current: Entries =
+            [(a, json!(1)), (b.clone(), json!(20)), (d.clone(), json!(4))].into();
+        assert_eq!(
+            diff(&base, &current),
+            vec![(b, Some(json!(20))), (c, None), (d, Some(json!(4)))]
+        );
+    }
+
+    #[test]
+    fn apply_pulled_then_diff_against_server_view_is_empty() {
+        let a = key(Collection::History, "a");
+        let b = key(Collection::History, "b");
+        let mut entries: Entries = [(a.clone(), json!(1)), (b.clone(), json!(2))].into();
+        let changes = [
+            Change {
+                key: a.clone(),
+                ..change(Some(json!(10)), 1, 1)
+            },
+            Change {
+                key: b.clone(),
+                ..change(None, 1, 1)
+            },
+            Change {
+                key: key(Collection::History, "z"),
+                ..change(Some(json!(9)), 1, 1)
+            },
+        ];
+        apply_pulled(&mut entries, &changes);
+        let server: Entries = [(a, json!(10)), (key(Collection::History, "z"), json!(9))].into();
+        assert!(diff(&server, &entries).is_empty());
+    }
+
+    #[test]
+    fn change_json_shape_is_stable() {
+        let c = Change {
+            id: Uuid::from_u128(1),
+            key: EntryKey {
+                collection: Collection::PlaylistItems,
+                parent: Some("p1".into()),
+                id: "i1".into(),
+            },
+            doc: None,
+            changed_at: 1_764_300_000_000,
+            device_id: Uuid::from_u128(2),
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","key":{"collection":"playlist_items","parent":"p1","id":"i1"},"doc":null,"changed_at":1764300000000,"device_id":"00000000-0000-0000-0000-000000000002"}"#
+        );
+    }
+
+    #[test]
+    fn mass_deletion_flags_only_large_collections_over_ratio() {
+        let mut base = Entries::new();
+        for i in 0..40 {
+            base.insert(key(Collection::History, &i.to_string()), json!(i));
+        }
+        for i in 0..6 {
+            base.insert(key(Collection::SearchHistory, &i.to_string()), json!(i));
+        }
+        let mut d: Vec<_> = (0..30)
+            .map(|i| (key(Collection::History, &i.to_string()), None))
+            .collect();
+        d.extend((0..5).map(|i| (key(Collection::SearchHistory, &i.to_string()), None)));
+        d.push((key(Collection::Settings, "x"), Some(json!(1))));
+        assert_eq!(
+            mass_deletions(&base, &d, 20, 0.5),
+            vec![Collection::History]
+        );
+        // exactly at the ratio is not flagged
+        assert!(mass_deletions(&base, &d[..20], 20, 0.5).is_empty());
+    }
+}

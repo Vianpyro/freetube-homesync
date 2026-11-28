@@ -4,3 +4,8 @@ pub mod nedb;
 
 pub use extract::{extract, rebuild};
 pub use model::{Collection, Entries, EntryKey, FileKind, LOCAL_ONLY_SETTINGS};
+pub mod api;
+pub mod merge;
+
+pub use api::{API_VERSION, PullResponse, PushRequest, PushResponse, ServerInfo};
+pub use merge::{Change, Versioned, apply_pulled, diff, mass_deletions};
