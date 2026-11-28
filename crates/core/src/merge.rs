@@ -87,7 +87,8 @@ pub fn apply_pulled(entries: &mut Entries, changes: &[Change]) {
     }
 }
 
-/// Collections with at least `min_entries` in `base` whose deletions exceed `max_ratio` of them.
+/// Collections whose every `base` entry is deleted, or with at least `min_entries` in `base`
+/// whose deletions exceed `max_ratio` of them.
 pub fn mass_deletions(
     base: &Entries,
     diff: &[(EntryKey, Option<Value>)],
@@ -111,7 +112,8 @@ pub fn mass_deletions(
         .into_iter()
         .filter(|(c, n)| {
             let d = deleted.get(c).copied().unwrap_or(0);
-            *n >= min_entries && d as f64 / *n as f64 > max_ratio
+            // emptied: small collections (a few playlists) need the guard most
+            d == *n || (*n >= min_entries && d as f64 / *n as f64 > max_ratio)
         })
         .map(|(c, _)| c)
         .collect()
@@ -293,5 +295,39 @@ mod tests {
         );
         // exactly at the ratio is not flagged
         assert!(mass_deletions(&base, &d[..20], 20, 0.5).is_empty());
+    }
+
+    fn base_of(c: Collection, n: usize) -> Entries {
+        (0..n).map(|i| (key(c, &i.to_string()), json!(i))).collect()
+    }
+
+    fn deleting(c: Collection, n: usize) -> Vec<(EntryKey, Option<Value>)> {
+        (0..n).map(|i| (key(c, &i.to_string()), None)).collect()
+    }
+
+    #[test]
+    fn emptying_a_small_collection_is_flagged() {
+        let base = base_of(Collection::Playlists, 2);
+        let pl = vec![Collection::Playlists];
+        assert_eq!(
+            mass_deletions(&base, &deleting(Collection::Playlists, 2), 20, 0.5),
+            pl
+        );
+        assert!(mass_deletions(&base, &deleting(Collection::Playlists, 1), 20, 0.5).is_empty());
+        assert!(mass_deletions(&Entries::new(), &[], 20, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_collection_of_exactly_min_entries_is_guarded() {
+        let base = base_of(Collection::History, 20);
+        let h = vec![Collection::History];
+        assert_eq!(
+            mass_deletions(&base, &deleting(Collection::History, 11), 20, 0.5),
+            h
+        );
+        assert!(mass_deletions(&base, &deleting(Collection::History, 10), 20, 0.5).is_empty());
+        // one below min_entries: only emptying it is flagged
+        let small = base_of(Collection::History, 19);
+        assert!(mass_deletions(&small, &deleting(Collection::History, 18), 20, 0.5).is_empty());
     }
 }
