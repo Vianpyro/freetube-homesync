@@ -196,7 +196,7 @@ Règles (`parent` vaut `None` sauf mention) :
   ```
   `changed_at` en millisecondes Unix. `mass_deletions` renvoie les collections où `base` a au moins `min_entries` entrées et où les suppressions dépassent `max_ratio` de celles-ci (le client utilisera 20 et 0.5).
 
-- [ ] **Step 1: Tests dans `merge.rs`**
+- [x] **Step 1: Tests dans `merge.rs`**
 
 ```rust
 #[test] fn later_change_beats_and_device_id_breaks_ties() {}
@@ -211,10 +211,10 @@ Règles (`parent` vaut `None` sauf mention) :
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
-- [ ] **Step 3:** Implémenter.
-- [ ] **Step 4:** PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(core): diff, last-write-wins merge and mass-deletion guard"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
+- [x] **Step 3:** Implémenter.
+- [x] **Step 4:** PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(core): diff, last-write-wins merge and mass-deletion guard"`
 
 ---
 
