@@ -454,12 +454,15 @@ dependencies = [
 name = "ftsync-client"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "dirs",
  "ftsync-core",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "url",
  "uuid",

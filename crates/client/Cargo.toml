@@ -11,7 +11,10 @@ serde_json.workspace = true
 uuid.workspace = true
 dirs.workspace = true
 url.workspace = true
+reqwest.workspace = true
 ftsync-core = { path = "../core" }
 
 [dev-dependencies]
 tempfile.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["net"] }
