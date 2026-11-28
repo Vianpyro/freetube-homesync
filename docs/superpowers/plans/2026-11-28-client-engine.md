@@ -130,9 +130,9 @@ impl Store {
 ```
 `save` écrit les deux fichiers en temporaire puis renomme `base.json` d'abord, `state.json` ensuite ; `load` refuse une `version` inconnue. `Entries` sérialisé comme liste de paires `[key, doc]` (les clés ne sont pas des chaînes).
 
-- [ ] **Step 1: Tests** : `fresh_state_has_random_device_id_and_empty_base`, `save_then_load_roundtrips` (avec pending, held, blocked), `unknown_version_is_an_error`, `no_temp_files_left`.
-- [ ] **Step 2–4:** RED → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): persist sync state and base atomically"`
+- [x] **Step 1: Tests** : `fresh_state_has_random_device_id_and_empty_base`, `save_then_load_roundtrips` (avec pending, held, blocked), `unknown_version_is_an_error`, `no_temp_files_left`.
+- [x] **Step 2–4:** RED → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): persist sync state and base atomically"`
 
 ---
 
