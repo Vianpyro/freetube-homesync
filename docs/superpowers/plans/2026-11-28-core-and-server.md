@@ -74,7 +74,7 @@ Règles de `parse` : une ligne JSON par ligne non vide, la dernière occurrence 
 
 `serialize` : index d'abord (ordre de `fieldName`), puis documents (ordre de `_id`), une ligne JSON compacte chacun, `\n` final.
 
-- [ ] **Step 1: Tests dans `nedb.rs` (`#[cfg(test)]`)**
+- [x] **Step 1: Tests dans `nedb.rs` (`#[cfg(test)]`)**
 
 ```rust
 #[test] fn last_line_wins_and_deleted_removes() {
@@ -102,10 +102,10 @@ Règles de `parse` : une ligne JSON par ligne non vide, la dernière occurrence 
 }
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL (fonctions absentes).
-- [ ] **Step 3:** Implémenter `parse` / `serialize` selon les règles ci-dessus.
-- [ ] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; `scripts/cargo.sh clippy --workspace --all-targets -- -D warnings` → aucun avertissement.
-- [ ] **Step 5:** `git add -A && git commit -m "feat(core): parse and serialize NeDB datafiles"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL (fonctions absentes).
+- [x] **Step 3:** Implémenter `parse` / `serialize` selon les règles ci-dessus.
+- [x] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; `scripts/cargo.sh clippy --workspace --all-targets -- -D warnings` → aucun avertissement.
+- [x] **Step 5:** `git add -A && git commit -m "feat(core): parse and serialize NeDB datafiles"`
 
 ---
 
