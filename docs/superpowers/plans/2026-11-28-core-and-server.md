@@ -145,7 +145,7 @@ Règles (`parent` vaut `None` sauf mention) :
 
 `rebuild` recopie toujours `previous.indexes`. Un doc sans la clé requise (`videoId`, `playlistItemId`, `sub.id`) dans un fichier valide : `extract` le **garde** sous `id = "_id:" + _id` pour ne rien perdre, et `rebuild` le réécrit tel quel.
 
-- [ ] **Step 1: Tests dans `extract.rs`**
+- [x] **Step 1: Tests dans `extract.rs`**
 
 ```rust
 #[test] fn roundtrip_is_identity_for_every_kind() { /* pour chaque FileKind, fixture inline réaliste :
@@ -163,10 +163,10 @@ Règles (`parent` vaut `None` sauf mention) :
 #[test] fn doc_without_video_id_is_kept() {}
 ```
 
-- [ ] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
-- [ ] **Step 3:** Implémenter `model.rs` et `extract.rs` selon le tableau.
-- [ ] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; clippy propre.
-- [ ] **Step 5:** `git commit -m "feat(core): extract FreeTube entries and rebuild datafiles"`
+- [x] **Step 2:** `scripts/cargo.sh test -p ftsync-core` → FAIL.
+- [x] **Step 3:** Implémenter `model.rs` et `extract.rs` selon le tableau.
+- [x] **Step 4:** `scripts/cargo.sh test -p ftsync-core` → PASS ; clippy propre.
+- [x] **Step 5:** `git commit -m "feat(core): extract FreeTube entries and rebuild datafiles"`
 
 ---
 
