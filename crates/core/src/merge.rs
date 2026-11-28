@@ -48,9 +48,11 @@ fn valid_key(key: &EntryKey) -> bool {
 }
 
 /// `None` is a deletion; a `Some(null)` doc would serialize as one, so it is refused.
-fn valid_doc(doc: Option<&Value>) -> bool {
+/// A top-level doc becomes a NeDB line, which must be an object; child items may be anything.
+fn valid_doc(collection: Collection, doc: Option<&Value>) -> bool {
     match doc {
         None => true,
+        Some(d) if !d.is_object() && !takes_parent(collection) => false,
         Some(Value::Null) => false,
         Some(d) => serde_json::to_vec(d).is_ok_and(|v| v.len() <= MAX_DOC_BYTES),
     }
@@ -63,10 +65,10 @@ impl Change {
     }
 
     /// What the server accepts: key `id` (and `parent`, present exactly for child collections)
-    /// of 1..=`MAX_KEY_CHARS` chars, and a doc that is `None` or any non-null JSON value of at
-    /// most `MAX_DOC_BYTES` serialized.
+    /// of 1..=`MAX_KEY_CHARS` chars, and a doc that is `None` or, of at most `MAX_DOC_BYTES`
+    /// serialized, an object (top-level collections) or any non-null JSON value (child items).
     pub fn is_valid(&self) -> bool {
-        valid_key(&self.key) && valid_doc(self.doc.as_ref())
+        valid_key(&self.key) && valid_doc(self.key.collection, self.doc.as_ref())
     }
 }
 
@@ -281,19 +283,22 @@ mod tests {
     fn is_valid_checks_key_parts_parent_and_doc() {
         let max = "x".repeat(MAX_KEY_CHARS);
         let over = "x".repeat(MAX_KEY_CHARS + 1);
-        // a doc of exactly MAX_DOC_BYTES once serialized: the two quotes count
+        // docs of exactly MAX_DOC_BYTES once serialized: quotes and `{"k":}` count
         let fits = json!("x".repeat(MAX_DOC_BYTES - 2));
         let too_big = json!("x".repeat(MAX_DOC_BYTES - 1));
-        let h = Collection::History;
+        let obj_fits = json!({"k": "x".repeat(MAX_DOC_BYTES - 8)});
+        let obj_too_big = json!({"k": "x".repeat(MAX_DOC_BYTES - 7)});
+        let (h, st) = (Collection::History, Collection::Settings);
         let (pi, subs) = (Collection::PlaylistItems, Collection::Subscriptions);
         for ok in [
             keyed(h, None, &max, Some(json!({}))),
             keyed(h, None, "é", None),
-            keyed(h, None, "i", Some(json!([1]))),
-            keyed(h, None, "i", Some(json!("s"))),
-            keyed(h, None, "i", Some(json!(3))),
-            keyed(h, None, "i", Some(json!(false))),
-            keyed(h, None, "i", Some(fits)),
+            keyed(h, None, "i", Some(obj_fits)),
+            keyed(pi, Some("p"), "i", Some(json!([1]))),
+            keyed(pi, Some("p"), "i", Some(json!("s"))),
+            keyed(subs, Some("p"), "i", Some(json!(3))),
+            keyed(subs, Some("p"), "i", Some(json!(false))),
+            keyed(pi, Some("p"), "i", Some(fits)),
             keyed(pi, Some("p"), "i", None),
             keyed(subs, Some(&max), "i", None),
         ] {
@@ -308,7 +313,12 @@ mod tests {
             keyed(pi, Some(""), "i", None),
             keyed(pi, Some(&over), "i", None),
             keyed(h, None, "i", Some(Value::Null)),
-            keyed(h, None, "i", Some(too_big)),
+            keyed(pi, Some("p"), "i", Some(Value::Null)),
+            keyed(h, None, "i", Some(obj_too_big)),
+            keyed(pi, Some("p"), "i", Some(too_big)),
+            keyed(h, None, "i", Some(json!("s"))),
+            keyed(st, None, "i", Some(json!("s"))),
+            keyed(h, None, "i", Some(json!([1]))),
         ] {
             assert!(!bad.is_valid(), "{:?}", bad.key);
         }

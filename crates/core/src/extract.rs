@@ -194,7 +194,8 @@ pub fn rebuild(kind: FileKind, entries: &Entries, previous: &Datafile) -> Datafi
 }
 
 /// Docs keyed and `_id`'d by their entry id, so a foreign `_id` cannot overwrite another doc.
-/// A NeDB line must be an object: a non-object doc (only a foreign client sends one) is dropped.
+/// A NeDB line must be an object: a non-object doc is dropped (unreachable through validated
+/// channels, `Change::is_valid` refuses it).
 fn rebuild_keyed(own: &OwnEntries) -> BTreeMap<String, Value> {
     own.iter()
         .filter(|(_, doc)| doc.is_object())
@@ -262,7 +263,7 @@ fn rebuild_history(own: &OwnEntries, previous: &Datafile) -> BTreeMap<String, Va
         .map(|(k, d)| history_doc_id(k, d))
         .collect();
     let mut docs = BTreeMap::new();
-    // As in `rebuild_keyed`, a non-object doc cannot be a NeDB line.
+    // As in `rebuild_keyed`, a non-object doc cannot be a NeDB line (unreachable once validated).
     for (k, doc) in own.iter().filter(|(_, d)| d.is_object()) {
         // Only the entry that owns the `videoId` key adopts the local `_id`;
         // duplicates (keyed by `_id`) keep theirs.

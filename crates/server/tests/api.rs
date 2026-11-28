@@ -339,6 +339,8 @@ async fn invalid_changes_are_rejected_one_by_one_and_the_rest_applied() {
         change("playlist_items", Some(""), "i", json!({})),
         change("playlist_items", Some(&long), "i", json!({})),
         change("history", None, "i", big),
+        change("history", None, "i", json!("a bare string")),
+        change("settings", None, "i", json!([1])),
     ];
     for (n, bad) in cases.into_iter().enumerate() {
         let (s, v) = a
