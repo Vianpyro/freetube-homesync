@@ -227,10 +227,10 @@ Règles (`parent` vaut `None` sauf mention) :
 - Consumes: `parse`, `serialize`, `extract`, `rebuild`, `FileKind::ALL`.
 - `cargo run -p ftsync-core --example inspect -- <dossier>` : pour chaque fichier présent, affiche le nombre de docs, d'index et d'entrées par collection, puis vérifie `extract(rebuild(extract(d), d)) == extract(d)` et `parse(serialize(d)) == d`. Code de sortie 1 si une vérification échoue. N'écrit **rien** dans le dossier.
 
-- [ ] **Step 1:** Implémenter l'exemple.
-- [ ] **Step 2:** Copier (lecture seule) les `.db` de FreeTube Windows de Vianney dans un dossier temporaire **hors du dépôt**, FreeTube fermé : `mkdir -p /tmp/ft && cp "$APPDATA/FreeTube/"*.db /tmp/ft/`.
-- [ ] **Step 3:** `MSYS_NO_PATHCONV=1 docker run --rm -v ftsync-registry:/usr/local/cargo/registry -v "$PWD":/w -v /tmp/ft:/ft:ro -w /w rust:1-bookworm cargo run -p ftsync-core --example inspect -- /ft` → toutes les vérifications OK. Noter dans le message de commit (sans données personnelles) : présence d'index, présence de `timeAdded` sur les vidéos de playlist, forme de l'`_id` du profil principal. Si l'ordre des playlists ou la clé d'une entrée ne tient pas, corriger la règle de Task 2 avec un test avant de continuer.
-- [ ] **Step 4:** `rm -rf /tmp/ft` puis `git commit -m "feat(core): add inspect example for real FreeTube data"`
+- [x] **Step 1:** Implémenter l'exemple.
+- [x] **Step 2:** Copier (lecture seule) les `.db` de FreeTube Windows de Vianney dans un dossier temporaire **hors du dépôt**, FreeTube fermé : `mkdir -p /tmp/ft && cp "$APPDATA/FreeTube/"*.db /tmp/ft/`.
+- [x] **Step 3:** `MSYS_NO_PATHCONV=1 docker run --rm -v ftsync-registry:/usr/local/cargo/registry -v "$PWD":/w -v /tmp/ft:/ft:ro -w /w rust:1-bookworm cargo run -p ftsync-core --example inspect -- /ft` → toutes les vérifications OK. Noter dans le message de commit (sans données personnelles) : présence d'index, présence de `timeAdded` sur les vidéos de playlist, forme de l'`_id` du profil principal. Si l'ordre des playlists ou la clé d'une entrée ne tient pas, corriger la règle de Task 2 avec un test avant de continuer.
+- [x] **Step 4:** `rm -rf /tmp/ft` puis `git commit -m "feat(core): add inspect example for real FreeTube data"`
 
 ---
 
