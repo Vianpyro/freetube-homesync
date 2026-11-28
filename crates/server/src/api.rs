@@ -185,7 +185,7 @@ fn client_ip(req: &Request, header: Option<&str>) -> IpAddr {
 
 /// IPv6 clients are limited per /64 (what one subscriber is handed), IPv4 per address.
 fn bucket(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
         v4 => v4,
     }

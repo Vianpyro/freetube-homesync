@@ -725,3 +725,16 @@ async fn a_failing_body_stream_is_400() {
         .unwrap();
     assert_eq!(a.send(req).await.0, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn ipv4_mapped_addresses_keep_their_ipv4_bucket() {
+    let a = app(&[("FTSYNC_RATE_PER_MIN_IP", "1")]);
+    let go = |peer| a.send(from_peer("/healthz", peer, None));
+    assert_eq!(go("[::ffff:10.0.0.1]:1").await.0, StatusCode::OK);
+    assert_eq!(go("[::ffff:10.0.0.2]:1").await.0, StatusCode::OK);
+    assert_eq!(go("10.0.0.1:1").await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        go("[::ffff:10.0.0.2]:2").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
