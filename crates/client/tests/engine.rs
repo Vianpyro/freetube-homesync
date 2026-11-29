@@ -882,6 +882,71 @@ async fn aborted_apply_where_freetube_kept_new_files_does_not_repush() {
     assert_eq!(base[&hkey("vid1")], history("vid1", 999));
 }
 
+#[tokio::test]
+async fn aborted_apply_absorbs_a_doc_that_took_the_local_id() {
+    let (_t, mut e) = synced().await;
+    let mut doc = history("vid1", 999);
+    doc["_id"] = json!("their-vid1");
+    let theirs = from_other_device(hkey("vid1"), Some(doc), t2());
+    e.server.remote(std::slice::from_ref(&theirs));
+    e.clock = t2;
+    assert!(!e.apply(&starts_at(3)).await.unwrap().applied);
+    // The rebuilt file kept our `_id` for vid1.
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.pushed, 0);
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
+    let (state, base) = e.store.load().unwrap();
+    assert!(state.pending.is_empty());
+    assert_eq!(base[&hkey("vid1")], history("vid1", 999));
+}
+
+#[tokio::test]
+async fn blocked_collection_file_is_not_rewritten_by_apply() {
+    let (_t, mut e) = synced().await;
+    e.data.clear(FileKind::Playlists);
+    let blocked = vec![Collection::Playlists, Collection::PlaylistItems];
+    let mut meta = playlist("pl-music", "Renommée", &[]);
+    meta.as_object_mut().unwrap().remove("videos");
+    let pl = pkey(Collection::Playlists, None, "pl-music");
+    e.server.remote(&[
+        from_other_device(pl.clone(), Some(meta), t2()),
+        from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2()),
+    ]);
+    e.clock = t2;
+
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pulled, r.applied, &r.blocked), (2, true, &blocked));
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    assert!(
+        !e.data
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&FileKind::Playlists),
+        "playlists.db is not written"
+    );
+    let (state, base) = e.store.load().unwrap();
+    assert_eq!(state.pending.keys().collect::<Vec<_>>(), [&pl]);
+    assert_eq!(state.blocked, blocked);
+    assert_eq!(base.len(), SEEDED, "the blocked deletions stay in the base");
+    assert_eq!(base[&hkey("vid1")], history("vid1", 999));
+
+    // Still blocked, still waiting: only confirming or restoring the playlists clears it.
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, &r.blocked), (0, &blocked));
+    assert!(
+        !e.data
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&FileKind::Playlists)
+    );
+    assert_eq!(e.store.load().unwrap().0.pending.len(), 1);
+}
+
 type FsEngine<'a> = Engine<FsDataDir, &'a StoreServer>;
 
 fn fs_device<'a>(t: &TempDir, name: &str, server: &'a StoreServer) -> FsEngine<'a> {

@@ -92,21 +92,25 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         Ok(report)
     }
 
-    /// Rebuilds the files from `entries` (the base) plus what is applicable in `pending`,
-    /// against the files as they are now; returns whether the write was committed.
+    /// Rebuilds the files from the base plus what is applicable in `pending`, against the
+    /// files as they are now; returns whether the write was committed. A file holding a
+    /// blocked collection is left alone, so writing never undoes deletions awaiting confirmation.
     fn write(
         &self,
         probe: &impl FreeTubeProbe,
         state: &mut State,
-        mut entries: Entries,
+        base: Entries,
     ) -> Result<bool, EngineError> {
-        let changes = applicable(&mut state.pending, &state.outbox, &entries);
+        let skipped = held_back(&state.blocked);
+        let changes = applicable(&mut state.pending, &state.outbox, &base, &skipped);
+        let mut entries = base.clone();
         apply_pulled(&mut entries, &changes);
         let files: BTreeMap<FileKind, Datafile> = self
             .data
             .read_all()?
-            .iter()
-            .map(|(kind, file)| (*kind, rebuild(*kind, &entries, file)))
+            .into_iter()
+            .filter(|(kind, _)| !kind.collections().iter().any(|c| skipped.contains(c)))
+            .map(|(kind, file)| (kind, rebuild(kind, &entries, &file)))
             .collect();
         if probe.running() {
             return Ok(false);
@@ -118,7 +122,8 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         for c in &changes {
             state.pending.remove(&c.key);
         }
-        self.store.save(state, &extract_all(&files))?;
+        let base = next_base(&base, &extract_all(&files), &skipped);
+        self.store.save(state, &base)?;
         Ok(true)
     }
 
@@ -227,13 +232,24 @@ fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<C
 /// aborted after FreeTube loaded the files): not an edit, re-pushing it would restamp it.
 fn absorb(pending: &mut BTreeMap<EntryKey, Change>, mut d: Diff) -> Diff {
     d.retain(|(k, doc)| {
-        let written = pending.get(k).is_some_and(|c| c.doc == *doc);
+        let written = pending
+            .get(k)
+            .is_some_and(|c| without_id(&c.doc) == without_id(doc));
         if written {
             pending.remove(k);
         }
         !written
     });
     d
+}
+
+/// `rebuild` gives a doc the local `_id`, which may not be the one it was received with.
+fn without_id(doc: &Option<Value>) -> Option<Value> {
+    let mut doc = doc.clone();
+    if let Some(Value::Object(fields)) = &mut doc {
+        fields.remove("_id");
+    }
+    doc
 }
 
 /// Drops the deletions of mass-deleted collections (unless confirmed once) and returns those
@@ -319,8 +335,9 @@ fn check_page(page: &PullResponse, since: i64, info: &ServerInfo) -> Result<(), 
     Ok(())
 }
 
-/// The base becomes what was read, plus the blocked deletions so the next diff flags them
-/// again. Held changes are in `local`, hence in the base, hence never re-sent.
+/// The base becomes what was read, plus the old entries of `blocked` collections, so the next
+/// diff flags their deletions again. Held changes are in `local`, hence in the base, hence never
+/// re-sent.
 fn next_base(old: &Entries, local: &Entries, blocked: &[Collection]) -> Entries {
     let mut base = local.clone();
     for (k, v) in old {
@@ -331,18 +348,30 @@ fn next_base(old: &Entries, local: &Entries, blocked: &[Collection]) -> Entries 
     base
 }
 
+/// Every collection sharing a file with a blocked one.
+fn held_back(blocked: &[Collection]) -> Vec<Collection> {
+    FileKind::ALL
+        .into_iter()
+        .map(FileKind::collections)
+        .filter(|cs| cs.iter().any(|c| blocked.contains(c)))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 /// Pending changes to write, in key order. A tombstone for a protected playlist is dropped:
 /// FreeTube's protected playlists are never deleted locally. A key with an unacknowledged
-/// local edit waits for the server's verdict.
+/// local edit, or in a `skipped` collection, waits.
 fn applicable(
     pending: &mut BTreeMap<EntryKey, Change>,
     outbox: &BTreeMap<EntryKey, Change>,
     base: &Entries,
+    skipped: &[Collection],
 ) -> Vec<Change> {
     pending.retain(|k, c| c.doc.is_some() || !protected(k, base));
     pending
         .values()
-        .filter(|c| !outbox.contains_key(&c.key))
+        .filter(|c| !outbox.contains_key(&c.key) && !skipped.contains(&c.key.collection))
         .cloned()
         .collect()
 }
@@ -384,7 +413,10 @@ mod tests {
             (other.key.clone(), other.clone()),
         ]);
         let outbox = BTreeMap::from([(mine.key.clone(), mine)]);
-        assert_eq!(applicable(&mut pending, &outbox, &Entries::new()), [other]);
+        assert_eq!(
+            applicable(&mut pending, &outbox, &Entries::new(), &[]),
+            [other]
+        );
         assert_eq!(pending.len(), 2, "it stays pending");
     }
 }
