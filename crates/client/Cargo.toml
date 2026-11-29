@@ -34,4 +34,6 @@ ftsync-core = { path = "../core" }
 [dev-dependencies]
 tempfile.workspace = true
 ftsync-server = { path = "../server" }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+jsonwebtoken.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
