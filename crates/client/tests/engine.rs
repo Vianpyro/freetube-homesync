@@ -986,6 +986,15 @@ async fn aborted_apply_where_freetube_kept_new_files_does_not_repush() {
         .map(|c| c.key)
         .collect();
     assert_eq!(sent, [hkey("vid2")]);
+    // While FreeTube runs, the written value is left out: not pushed, not absorbed.
+    let (state, base) = e.store.load().unwrap();
+    assert_eq!(state.pending.keys().collect::<Vec<_>>(), [&hkey("vid1")]);
+    assert_eq!(base[&hkey("vid1")], history("vid1", 10));
+
+    // Closed, it is absorbed.
+    e.clock = t4;
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (0, false));
     assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
     let (state, base) = e.store.load().unwrap();
     assert!(state.pending.is_empty());
@@ -1005,12 +1014,41 @@ async fn aborted_apply_absorbs_a_doc_that_took_the_local_id() {
     assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
 
     e.clock = t3;
-    let r = e.observe().await.unwrap();
-    assert_eq!(r.pushed, 0);
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (0, false));
     assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
     let (state, base) = e.store.load().unwrap();
     assert!(state.pending.is_empty());
     assert_eq!(base[&hkey("vid1")], history("vid1", 999));
+}
+
+#[tokio::test]
+async fn freetube_compacting_its_old_copy_back_pushes_nothing() {
+    let (_t, mut e) = synced().await;
+    let theirs = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2());
+    e.server.remote(std::slice::from_ref(&theirs));
+    e.clock = t2;
+    // FreeTube started right after the write, having loaded the old files.
+    assert!(!e.apply(&starts_at(3)).await.unwrap().applied);
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+
+    // Running, the new file is seen: nothing pushed, the pending change kept.
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.pulled), (0, 0));
+    assert_eq!(e.server.pushed().len(), SEEDED);
+    assert_eq!(e.store.load().unwrap().0.pending.len(), 1);
+
+    // FreeTube compacts its old copy back over the write, then closes: nothing pushed, the
+    // pending change written again.
+    e.data.put(FileKind::History, history("vid1", 10));
+    e.clock = t4;
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (0, true));
+    assert_eq!(e.server.pushed().len(), SEEDED);
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    assert!(e.store.load().unwrap().0.pending.is_empty());
 }
 
 #[tokio::test]

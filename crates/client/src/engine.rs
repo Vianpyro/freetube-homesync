@@ -17,6 +17,7 @@ use crate::datadir::{DataDir, DataDirError};
 use crate::probe::FreeTubeProbe;
 use crate::server::{SyncError, SyncServer};
 use crate::state::{State, StateError, Store};
+use crate::sync::Phase;
 
 /// Mass-deletion guard: a collection this big (or emptied) losing more than this ratio is held.
 const GUARD_MIN_ENTRIES: usize = 20;
@@ -76,18 +77,25 @@ pub fn extract_all(files: &BTreeMap<FileKind, Datafile>) -> Entries {
 }
 
 impl<D: DataDir, S: SyncServer> Engine<D, S> {
-    /// One sync cycle, safe while FreeTube runs. A server that lost our changes (409) gets
-    /// one first-sync-style redo from cursor 0.
+    /// One sync cycle, safe while FreeTube runs. A local value equal to its pending one is
+    /// left out: it may be an aborted apply's write that FreeTube loaded, or FreeTube's own
+    /// older copy about to be compacted back over it; the observe inside `apply` decides.
     pub async fn observe(&self) -> Result<Report, EngineError> {
-        match self.cycle(false).await {
-            Err(EngineError::Sync(SyncError::CursorAhead)) => self.cycle(true).await,
+        self.sync(Phase::Running).await
+    }
+
+    /// A server that lost our changes (409) gets one first-sync-style redo from cursor 0.
+    async fn sync(&self, phase: Phase) -> Result<Report, EngineError> {
+        match self.cycle(false, phase).await {
+            Err(EngineError::Sync(SyncError::CursorAhead)) => self.cycle(true, phase).await,
             other => other,
         }
     }
 
-    /// A full `observe`, then `pending` written into FreeTube's files. FreeTube seen running
+    /// A full cycle, then `pending` written into FreeTube's files. FreeTube seen running
     /// just before or just after the write commits nothing: base and `pending` stay, the next
-    /// apply writes again, and `absorb` spares the next observe from re-pushing kept files.
+    /// apply writes again. FreeTube being closed, a local value equal to its pending one is
+    /// that write, kept: it is absorbed instead of re-pushed.
     ///
     /// A network failure after the detection checkpoint still writes the `pending` already
     /// saved (an offline device catches up on what it had pulled), then returns that error.
@@ -95,7 +103,7 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         if probe.running() {
             return Err(EngineError::FreeTubeRunning);
         }
-        let (mut report, failure) = match self.observe().await {
+        let (mut report, failure) = match self.sync(Phase::Closed).await {
             Ok(report) => (report, None),
             Err(EngineError::Sync(e)) => (Report::default(), Some(e)),
             Err(e) => return Err(e),
@@ -152,22 +160,22 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         // FreeTube starting from here on loads the files just written, so committing them as
         // the base cannot see phantom deletions; its later edits show up in the next diff.
         self.store
-            .save(state, &next_base(base, &extract_all(&files), skipped))?;
+            .save(state, &next_base(base, &extract_all(&files), skipped, &[]))?;
         Ok(true)
     }
 
     /// Steps 2–4, saved before any network call so an edit keeps the id and time it was
     /// detected with until the server acknowledges it. An idle poll changes nothing and writes
     /// nothing: the state file runs to megabytes.
-    fn checkpoint(&self, restart: bool) -> Result<Checkpoint, EngineError> {
+    fn checkpoint(&self, restart: bool, phase: Phase) -> Result<Checkpoint, EngineError> {
         let (loaded, old_base) = self.store.load()?;
         let mut state = loaded.clone();
         if restart {
             start_over(&mut state);
         }
         let local = extract_all(&self.data.read_all()?);
-        let blocked = detect(&mut state, &old_base, &local, (self.clock)());
-        let base = next_base(&old_base, &local, &blocked);
+        let (blocked, kept) = detect(&mut state, &old_base, &local, (self.clock)(), phase);
+        let base = next_base(&old_base, &local, &blocked, &kept);
         if state != loaded || base != old_base {
             self.store.save(&state, &base)?;
         }
@@ -181,13 +189,13 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
 
     /// An error after the checkpoint keeps it; the state is saved again only if the server
     /// moved it.
-    async fn cycle(&self, restart: bool) -> Result<Report, EngineError> {
+    async fn cycle(&self, restart: bool, phase: Phase) -> Result<Report, EngineError> {
         let Checkpoint {
             mut state,
             base,
             local,
             blocked,
-        } = self.checkpoint(restart)?;
+        } = self.checkpoint(restart, phase)?;
         let saved = state.clone();
         let info = self.server.info().await?;
         detect_epoch(&mut state, &info);
@@ -267,9 +275,25 @@ fn detect_epoch(state: &mut State, info: &ServerInfo) {
 }
 
 /// Steps 2–4: queues the edits since the base, stamped once with `now`, replacing what was
-/// queued for their keys; returns the collections whose deletions the guard holds back.
-fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<Collection> {
-    let d = absorb(&mut state.pending, &state.outbox, diff(base, local));
+/// queued for their keys. Returns the collections whose deletions the guard holds back, and
+/// the keys left out while FreeTube runs (see `written`), whose base must stay as it was.
+fn detect(
+    state: &mut State,
+    base: &Entries,
+    local: &Entries,
+    now: i64,
+    phase: Phase,
+) -> (Vec<Collection>, Vec<EntryKey>) {
+    let (d, written) = split_written(&state.pending, &state.outbox, diff(base, local));
+    let kept = match phase {
+        Phase::Running => written,
+        Phase::Closed => {
+            for k in &written {
+                state.pending.remove(k);
+            }
+            Vec::new()
+        }
+    };
     let (d, blocked) = guard(base, d, state);
     for c in changes_from_diff(d, state.device_id, now) {
         // Before the first sync only edits of known entries carry a time; `union` sends the rest.
@@ -279,29 +303,27 @@ fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<C
     }
     state.allow_deletions_once = false;
     state.blocked.clone_from(&blocked);
-    blocked
+    (blocked, kept)
 }
 
-/// A local value equal to its pending one is that remote change already written (an apply
-/// aborted after FreeTube loaded the files): not an edit, re-pushing it would restamp it.
-/// A queued key is never absorbed: the user went back to that value, and the queued edit
-/// must be replaced, not sent.
-fn absorb(
-    pending: &mut BTreeMap<EntryKey, Change>,
+/// Splits off the local values equal to their pending one: not edits, re-pushing one would
+/// restamp it. FreeTube closed, such a value is that remote change already written (an apply
+/// aborted after FreeTube loaded the files), and it is absorbed. FreeTube running, it may
+/// also be FreeTube's own older copy, compacted back over the write later: it is left for the
+/// closed phase to decide. A queued key is never split off: the user went back to that value,
+/// and the queued edit must be replaced, not sent.
+fn split_written(
+    pending: &BTreeMap<EntryKey, Change>,
     outbox: &BTreeMap<EntryKey, Change>,
-    mut d: Diff,
-) -> Diff {
-    d.retain(|(k, doc)| {
-        let written = !outbox.contains_key(k)
+    d: Diff,
+) -> (Diff, Vec<EntryKey>) {
+    let (written, edits): (Diff, Diff) = d.into_iter().partition(|(k, doc)| {
+        !outbox.contains_key(k)
             && pending
                 .get(k)
-                .is_some_and(|c| without_id(&c.doc) == without_id(doc));
-        if written {
-            pending.remove(k);
-        }
-        !written
+                .is_some_and(|c| without_id(&c.doc) == without_id(doc))
     });
-    d
+    (edits, written.into_iter().map(|(k, _)| k).collect())
 }
 
 /// `rebuild` gives a doc the local `_id`, which may not be the one it was received with.
@@ -399,13 +421,19 @@ fn check_page(page: &PullResponse, since: i64, info: &ServerInfo) -> Result<(), 
 
 /// The base becomes what was read, plus the old entries of `blocked` collections, so the next
 /// diff flags their deletions again. Held changes are in `local`, hence in the base, hence never
-/// re-sent.
-fn next_base(old: &Entries, local: &Entries, blocked: &[Collection]) -> Entries {
+/// re-sent. The `kept` keys keep their old value (or absence).
+fn next_base(old: &Entries, local: &Entries, blocked: &[Collection], kept: &[EntryKey]) -> Entries {
     let mut base = local.clone();
     for (k, v) in old {
         if blocked.contains(&k.collection) {
             base.entry(k.clone()).or_insert_with(|| v.clone());
         }
+    }
+    for k in kept {
+        match old.get(k) {
+            Some(v) => base.insert(k.clone(), v.clone()),
+            None => base.remove(k),
+        };
     }
     base
 }
