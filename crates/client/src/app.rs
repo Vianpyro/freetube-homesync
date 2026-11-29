@@ -14,11 +14,20 @@ use crate::server::{SyncError, TokenSource};
 use crate::state::{State, StateError, Store};
 use crate::sync::Phase;
 
+/// No single FreeTube data directory to sync.
 #[derive(thiserror::Error, Debug)]
-#[error(
-    "Dossier de données FreeTube introuvable. Emplacements essayés : {0}. Indiquez `data_dir` dans config.toml."
-)]
-pub struct NoDataDir(pub String);
+pub enum NoDataDir {
+    #[error(
+        "Dossier de données FreeTube introuvable. Emplacements essayés : {0}. Indiquez `data_dir` dans config.toml."
+    )]
+    Missing(String),
+    /// Two installs (Linux: native and Flatpak): syncing the wrong one would look like a
+    /// mass deletion, so the user picks.
+    #[error(
+        "Plusieurs dossiers de données FreeTube : {0}. Indiquez lequel synchroniser dans `data_dir` (config.toml)."
+    )]
+    Ambiguous(String),
+}
 
 /// What a failed `ftsync login` reports: a taken callback port is the one failure the user
 /// fixes by hand, so it says how.
@@ -50,22 +59,26 @@ pub fn user_data_dir(config: &Config) -> Result<PathBuf, NoDataDir> {
     resolve_data_dir(config, &candidates)
 }
 
-/// `data_dir` from the config, else the first candidate that exists.
+/// `data_dir` from the config, else the one candidate that exists.
 ///
 /// # Errors
-/// `NoDataDir`, listing the candidates, when none exists.
+/// `Missing`, listing the candidates, when none exists; `Ambiguous` when several do.
 pub fn resolve_data_dir(config: &Config, candidates: &[PathBuf]) -> Result<PathBuf, NoDataDir> {
     if let Some(dir) = &config.data_dir {
         return Ok(dir.clone());
     }
-    candidates
-        .iter()
-        .find(|p| p.is_dir())
-        .cloned()
-        .ok_or_else(|| {
-            let tried: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
-            NoDataDir(tried.join(", "))
-        })
+    let list = |ps: &[&PathBuf]| {
+        let names: Vec<_> = ps.iter().map(|p| p.display().to_string()).collect();
+        names.join(", ")
+    };
+    let found: Vec<_> = candidates.iter().filter(|p| p.is_dir()).collect();
+    match found[..] {
+        [one] => Ok(one.clone()),
+        [] => Err(NoDataDir::Missing(list(
+            &candidates.iter().collect::<Vec<_>>(),
+        ))),
+        _ => Err(NoDataDir::Ambiguous(list(&found))),
+    }
 }
 
 /// The URL rules of `Config`: https, or http on loopback, no credentials. Returns the URL
@@ -406,9 +419,16 @@ Envoi refusé par le serveur (413)"
         let also = t.path().join("also");
         std::fs::create_dir(&there).unwrap();
         std::fs::create_dir(&also).unwrap();
-        let cands = [missing.clone(), there.clone(), also];
+        let cands = [missing.clone(), there.clone()];
         let none = Config::default();
         assert_eq!(resolve_data_dir(&none, &cands).unwrap(), there);
+        let both = [missing.clone(), there.clone(), also.clone()];
+        let e = resolve_data_dir(&none, &both).unwrap_err();
+        assert!(
+            matches!(&e, NoDataDir::Ambiguous(l) if l.contains("there") && l.contains("also") && !l.contains("missing")),
+            "{e}"
+        );
+        assert!(e.to_string().contains("`data_dir`"), "{e}");
         let set = Config {
             data_dir: Some("/x".into()),
             ..Config::default()
@@ -416,9 +436,8 @@ Envoi refusé par le serveur (413)"
         assert_eq!(resolve_data_dir(&set, &cands).unwrap(), Path::new("/x"));
         let e = resolve_data_dir(&none, &[missing.clone(), t.path().join("m2")]).unwrap_err();
         assert!(
-            e.0.contains("missing") && e.0.contains(", ") && e.0.contains("m2"),
-            "{}",
-            e.0
+            matches!(&e, NoDataDir::Missing(l) if l.contains("missing") && l.contains(", ") && l.contains("m2")),
+            "{e}"
         );
         assert!(resolve_data_dir(&none, &[]).is_err());
     }

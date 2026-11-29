@@ -79,7 +79,7 @@ impl Host for TestHost {
     }
     fn data_dir(&self, _config: &Config) -> Result<Shared, NoDataDir> {
         if self.no_data.load(Ordering::SeqCst) {
-            return Err(NoDataDir("/nowhere".into()));
+            return Err(NoDataDir::Missing("/nowhere".into()));
         }
         Ok(self.data.clone())
     }

@@ -10,7 +10,7 @@ use crate::app::{
     format_tick, login_failure, now_ms, restore, save_server_url,
 };
 use crate::auth::{self, OidcTokens, SecretStore};
-use crate::config::{Config, ConfigError, client_dir};
+use crate::config::{Config, ConfigError, client_dir, state_dir};
 use crate::daemon::{self, Line, Session, TickError, TickResult, Ticker, locked_tick};
 use crate::datadir::DataDir;
 use crate::engine::{Engine, EngineError};
@@ -66,13 +66,13 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The current user's.
+    /// The current user's: the config in the config directory, the rest in the local data
+    /// directory.
     ///
     /// # Errors
-    /// `NoConfigDir` on a system without a user config directory.
+    /// `NoConfigDir` on a system without those directories.
     pub fn of_user() -> Result<Self, ConfigError> {
-        let dir = client_dir()?;
-        Ok(Self::new(&dir, &dir, DEFAULT_WAIT))
+        Ok(Self::new(&client_dir()?, &state_dir()?, DEFAULT_WAIT))
     }
 
     /// Explicit directories and lock wait, for tests.
@@ -143,7 +143,14 @@ pub async fn dispatch(
         Cmd::Login { server_url } => login(&server_url, config, paths, host).await,
         Cmd::Sync => sync_once(config, paths, host).await,
         Cmd::Run => run(config, paths, host).await,
-        Cmd::Status => Ok(format_status(config, &store.load()?.0, store.last_sync())),
+        Cmd::Status => Ok(format!(
+            "{}
+Configuration : {}
+État : {}",
+            format_status(config, &store.load()?.0, store.last_sync()),
+            paths.config.display(),
+            paths.state.display()
+        )),
         Cmd::ConfirmDeletions => confirm(&store),
         Cmd::Restore => restore_blocked(&store),
         Cmd::Logout => logout(config, host),

@@ -11,7 +11,7 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("no user config directory on this system")]
+    #[error("no user config or local data directory on this system")]
     NoConfigDir,
 }
 
@@ -149,8 +149,15 @@ pub fn freetube_data_dir_candidates(os: Os, home: &Path, appdata: Option<&Path>)
     }
 }
 
+/// Where `config.toml` lives.
 pub fn client_dir() -> Result<PathBuf, ConfigError> {
     client_dir_from(dirs::config_dir())
+}
+
+/// Where the state, its backups and the lock live: local data, not configuration (the
+/// state runs to megabytes, and roaming profiles must not carry it).
+pub fn state_dir() -> Result<PathBuf, ConfigError> {
+    client_dir_from(dirs::data_local_dir())
 }
 
 fn client_dir_from(config_dir: Option<PathBuf>) -> Result<PathBuf, ConfigError> {

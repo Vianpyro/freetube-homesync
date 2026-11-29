@@ -1,5 +1,5 @@
 //! The `ftsync` binary end to end, against an isolated config directory and a dead server.
-//! Unix only: it relies on `XDG_CONFIG_HOME` and `kill`, and elsewhere would touch the real
+//! Unix only: it relies on `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `kill`, and elsewhere would touch the real
 //! user configuration.
 #![cfg(unix)]
 
@@ -30,6 +30,7 @@ fn home(server: Option<&str>) -> tempfile::TempDir {
 fn ftsync(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ftsync"));
     c.env("XDG_CONFIG_HOME", home.join("cfg"))
+        .env("XDG_DATA_HOME", home.join("data"))
         .env("HOME", home)
         .env_remove("RUST_LOG");
     c
@@ -54,10 +55,20 @@ fn status_reads_without_a_server() {
     let out = text(&out.stdout);
     assert!(out.contains("Serveur : http://127.0.0.1:9"), "{out}");
     assert!(out.contains("Dernière synchro : jamais"), "{out}");
+    let config = t.path().join("cfg/freetube-homesync/config.toml");
+    assert!(
+        out.contains(&format!("Configuration : {}", config.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("État : {}", state_dir(t.path()).display())),
+        "{out}"
+    );
 }
 
-fn config_dir(home: &Path) -> std::path::PathBuf {
-    home.join("cfg/freetube-homesync")
+/// The state, separate from the config.
+fn state_dir(home: &Path) -> std::path::PathBuf {
+    home.join("data/freetube-homesync")
 }
 
 #[test]
@@ -66,14 +77,14 @@ fn confirm_deletions_with_nothing_blocked_does_nothing() {
     let out = run(t.path(), &["confirm-deletions"]);
     assert!(out.status.success());
     assert!(text(&out.stdout).contains("Aucune suppression bloquée."));
-    assert!(!config_dir(t.path()).join("state.json").exists());
+    assert!(!state_dir(t.path()).join("state.json").exists());
 }
 
 #[test]
 fn confirm_deletions_names_the_blocked_collections() {
     let t = home(None);
     let store = Store {
-        dir: config_dir(t.path()),
+        dir: state_dir(t.path()),
     };
     let (mut st, base) = store.load().unwrap();
     st.blocked.push(Collection::Playlists);
@@ -131,7 +142,7 @@ fn run_retries_and_stops_cleanly_on_sigterm() {
 #[test]
 fn run_skips_ticks_while_a_one_shot_command_holds_the_lock() {
     let t = home(Some(DEAD));
-    let _held = lock_instance(&config_dir(t.path())).unwrap();
+    let _held = lock_instance(&state_dir(t.path())).unwrap();
     let child = ftsync(t.path())
         .arg("run")
         .env("RUST_LOG", "debug")
