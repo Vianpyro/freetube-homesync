@@ -45,7 +45,7 @@ pub struct Engine<D: DataDir, S: SyncServer> {
     pub clock: fn() -> i64,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     /// Changes the server accepted (won or superseded).
     pub pushed: usize,

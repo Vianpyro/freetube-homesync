@@ -60,10 +60,10 @@ pub fn next_delay(current: Duration, outcome: Outcome, poll: Duration) -> Durati
     }
 }
 
-/// True once per streak of `LoginRequired`; `shown` remembers the streak.
-pub fn notice_once(shown: &mut bool, outcome: Outcome) -> bool {
-    let first = outcome == Outcome::LoginRequired && !*shown;
-    *shown = outcome == Outcome::LoginRequired;
+/// True on the first of a streak of `active` ticks; `shown` remembers the streak.
+pub fn notice_once(shown: &mut bool, active: bool) -> bool {
+    let first = active && !*shown;
+    *shown = active;
     first
 }
 
@@ -122,16 +122,10 @@ mod tests {
     }
 
     #[test]
-    fn login_notice_is_shown_once_per_streak() {
+    fn a_notice_is_shown_once_per_streak() {
         let mut shown = false;
-        let seq = [
-            Outcome::LoginRequired,
-            Outcome::LoginRequired,
-            Outcome::Transient,
-            Outcome::LoginRequired,
-            Outcome::Success,
-        ];
-        let got: Vec<_> = seq.iter().map(|o| notice_once(&mut shown, *o)).collect();
+        let seq = [true, true, false, true, false];
+        let got: Vec<_> = seq.iter().map(|a| notice_once(&mut shown, *a)).collect();
         assert_eq!(got, [true, false, false, true, false]);
     }
 }

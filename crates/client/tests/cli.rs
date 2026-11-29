@@ -1,4 +1,8 @@
 //! The `ftsync` binary end to end, against an isolated config directory and a dead server.
+//! Unix only: it relies on `XDG_CONFIG_HOME` and `kill`, and elsewhere would touch the real
+//! user configuration.
+#![cfg(unix)]
+
 use std::{
     fs,
     path::Path,
@@ -6,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-use ftsync_client::lock::lock_instance;
+use ftsync_client::{lock::lock_instance, state::Store};
+use ftsync_core::model::Collection;
 
 /// A home where nothing exists; `server` is written to config.toml when given.
 fn home(server: Option<&str>) -> tempfile::TempDir {
@@ -26,6 +31,7 @@ fn ftsync(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ftsync"));
     c.env("XDG_CONFIG_HOME", home.join("cfg"))
         .env("HOME", home)
+        .env("FTSYNC_LOCK_WAIT_MS", "300")
         .env_remove("RUST_LOG");
     c
 }
@@ -51,16 +57,25 @@ fn status_reads_without_a_server() {
     assert!(out.contains("Dernière synchro : jamais"), "{out}");
 }
 
+fn config_dir(home: &Path) -> std::path::PathBuf {
+    home.join("cfg/freetube-homesync")
+}
+
 #[test]
-fn a_second_instance_exits_with_2() {
+fn one_shot_commands_give_up_with_2_when_the_lock_stays_held() {
     let t = home(Some(DEAD));
-    let _held = lock_instance(&t.path().join("cfg/freetube-homesync")).unwrap();
-    for cmd in ["sync", "run", "confirm-deletions", "logout"] {
-        let out = run(t.path(), &[cmd]);
-        assert_eq!(out.status.code(), Some(2), "{cmd}");
+    let _held = lock_instance(&config_dir(t.path())).unwrap();
+    for args in [
+        &["sync"][..],
+        &["confirm-deletions"],
+        &["logout"],
+        &["login", DEAD],
+    ] {
+        let out = run(t.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(
             text(&out.stderr).contains("Une autre instance de ftsync est déjà en cours."),
-            "{cmd}"
+            "{args:?}"
         );
     }
     assert!(
@@ -70,13 +85,44 @@ fn a_second_instance_exits_with_2() {
 }
 
 #[test]
-fn confirm_deletions_is_remembered() {
+fn a_one_shot_command_waits_for_the_lock_and_then_succeeds() {
+    let t = home(None);
+    let held = lock_instance(&config_dir(t.path())).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        drop(held);
+    });
+    let out = ftsync(t.path())
+        .env("FTSYNC_LOCK_WAIT_MS", "20000")
+        .arg("confirm-deletions")
+        .output()
+        .unwrap();
+    releaser.join().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn confirm_deletions_with_nothing_blocked_does_nothing() {
     let t = home(None);
     let out = run(t.path(), &["confirm-deletions"]);
     assert!(out.status.success());
-    assert!(text(&out.stdout).contains("autorisera les suppressions"));
-    let state = fs::read_to_string(t.path().join("cfg/freetube-homesync/state.json")).unwrap();
-    assert!(state.contains("\"allow_deletions_once\":true"));
+    assert!(text(&out.stdout).contains("Aucune suppression bloquée."));
+    assert!(!config_dir(t.path()).join("state.json").exists());
+}
+
+#[test]
+fn confirm_deletions_names_the_blocked_collections() {
+    let t = home(None);
+    let store = Store {
+        dir: config_dir(t.path()),
+    };
+    let (mut st, base) = store.load().unwrap();
+    st.blocked.push(Collection::Playlists);
+    store.save(&st, &base).unwrap();
+    let out = run(t.path(), &["confirm-deletions"]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).contains("playlists"));
+    assert!(store.load().unwrap().0.allow_deletions_once);
 }
 
 #[test]
@@ -118,4 +164,26 @@ fn run_retries_and_stops_cleanly_on_sigterm() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{:?}", out.status);
     assert!(text(&out.stderr).contains("synchronisation échouée"));
+}
+
+#[test]
+fn run_skips_ticks_while_a_one_shot_command_holds_the_lock() {
+    let t = home(Some(DEAD));
+    let _held = lock_instance(&config_dir(t.path())).unwrap();
+    let child = ftsync(t.path())
+        .arg("run")
+        .env("RUST_LOG", "debug")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let err = text(&out.stderr);
+    assert!(err.contains("tick ignoré"), "{err}");
+    assert!(!err.contains("synchronisation échouée"), "{err}");
 }

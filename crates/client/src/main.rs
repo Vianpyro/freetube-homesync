@@ -9,18 +9,19 @@ use std::{
 use clap::{Parser, Subcommand};
 use ftsync_client::{
     app::{
-        Anonymous, check_url, collection_name, confirm_deletions, format_report, format_status,
-        now_ms, resolve_data_dir, save_server_url,
+        Anonymous, TickResult, blocked_in, check_url, collection_name, confirm_deletions,
+        format_blocked, format_status, format_tick, normalize_url, now_ms, resolve_data_dir,
+        save_server_url, tick_line,
     },
     auth::{AuthError, KeyringStore, OidcTokens, SecretStore},
     config::{Config, client_dir, current_os, freetube_data_dir_candidates},
     datadir::FsDataDir,
-    engine::{Engine, EngineError, Report},
-    lock::{LockError, lock_instance},
+    engine::Engine,
+    lock::{LockError, lock_instance, lock_instance_wait, lock_wait},
     probe::SysinfoProbe,
     server::{HttpServer, SyncError, SyncServer},
-    state::Store,
-    sync::{Phase, classify, next_delay, notice_once, tick},
+    state::{StateError, Store},
+    sync::{Outcome, Phase, classify, next_delay, notice_once, tick},
 };
 use ftsync_core::ServerInfo;
 use tracing_subscriber::EnvFilter;
@@ -82,9 +83,11 @@ async fn main() -> ExitCode {
 async fn start(command: Cmd) -> Res<()> {
     let dir = client_dir()?;
     let config = Config::load(&dir.join("config.toml"))?;
-    // `status` only reads, so it runs beside a long-lived `run`.
-    let _lock = (!matches!(command, Cmd::Status))
-        .then(|| lock_instance(&dir))
+    // `status` only reads; `run` locks each tick, so one-shot commands can slip in between
+    // ticks and wait (up to a minute) when a tick is under way.
+    let wait = lock_wait(std::env::var("FTSYNC_LOCK_WAIT_MS").ok().as_deref());
+    let _lock = (!matches!(command, Cmd::Status | Cmd::Run))
+        .then(|| lock_instance_wait(&dir, wait))
         .transpose()?;
     dispatch(command, &config, &dir).await
 }
@@ -116,6 +119,8 @@ fn server_url(config: &Config) -> Res<&str> {
 }
 
 async fn login(url: &str, config_path: &Path) -> Res<()> {
+    let url = check_url(url)?;
+    let url = url.as_str();
     let info = checked_info(url).await?;
     authenticate(&info, url).await?;
     save_server_url(config_path, url)?;
@@ -124,7 +129,6 @@ async fn login(url: &str, config_path: &Path) -> Res<()> {
 }
 
 async fn checked_info(url: &str) -> Res<ServerInfo> {
-    check_url(url)?;
     Ok(HttpServer::new(url, Anonymous)?.info().await?)
 }
 
@@ -142,6 +146,7 @@ async fn authenticate(info: &ServerInfo, url: &str) -> Result<(), AuthError> {
 }
 
 async fn connect(url: &str) -> Result<Http, SyncError> {
+    let url = normalize_url(url);
     let info = HttpServer::new(url, Anonymous)?.info().await?;
     let keyring = KeyringStore {
         account: url.to_owned(),
@@ -179,7 +184,7 @@ fn probe(config: &Config) -> SysinfoProbe {
 async fn sync_once(config: &Config, dir: &Path) -> Res<()> {
     let engine = engine(connect(server_url(config)?).await?, &data_dir(config)?, dir);
     let (phase, report) = tick(&engine, &probe(config), None).await;
-    println!("{}", format_report(phase, &report?));
+    println!("{}", format_tick(phase, report)?);
     Ok(())
 }
 
@@ -193,20 +198,12 @@ async fn run(config: &Config, dir: &Path) -> Res<()> {
         shutdown_signal().await;
         let _ = stop_tx.send(true);
     });
-    let (mut engine, mut delay, mut last, mut shown) = (None, poll, None, false);
+    let (mut engine, mut delay, mut last) = (None, poll, None);
+    let mut notices = Notices::default();
     while !*stop.borrow() {
         let result = run_once(&mut engine, (config, &data, dir), &probe, &mut last).await;
         let outcome = classify(&result);
-        match &result {
-            Ok((phase, report)) if *report != Report::default() => {
-                println!("{}", format_report(*phase, report));
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("synchronisation échouée : {e}"),
-        }
-        if notice_once(&mut shown, outcome) {
-            eprintln!("Reconnexion requise : lancez `ftsync login {url}`.");
-        }
+        announce(&mut notices, url, &result, outcome);
         delay = next_delay(delay, outcome, poll);
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
@@ -216,23 +213,56 @@ async fn run(config: &Config, dir: &Path) -> Res<()> {
     Ok(())
 }
 
-/// One tick, connecting first if the previous attempts could not.
+/// Which notices are already on screen, so each shows once per streak.
+#[derive(Default)]
+struct Notices {
+    login: bool,
+    blocked: bool,
+}
+
+fn announce(notices: &mut Notices, url: &str, result: &TickResult, outcome: Outcome) {
+    if let Some(line) = tick_line(result) {
+        println!("{line}");
+    }
+    if let Err(e) = result {
+        tracing::warn!("synchronisation échouée : {e}");
+    }
+    if notice_once(&mut notices.login, outcome == Outcome::LoginRequired) {
+        eprintln!("Reconnexion requise : lancez `ftsync login {url}`.");
+    }
+    let blocked = blocked_in(result);
+    if notice_once(&mut notices.blocked, !blocked.is_empty()) {
+        println!("{}", format_blocked(blocked));
+    }
+}
+
+/// One tick under the instance lock, connecting first if the previous attempts could not.
+/// `None` when a one-shot command holds the lock: this tick is skipped.
 async fn run_once(
     engine: &mut Option<Eng>,
     (config, data, dir): (&Config, &Path, &Path),
     probe: &SysinfoProbe,
     last: &mut Option<Phase>,
-) -> Result<(Phase, Report), EngineError> {
-    if engine.is_none() {
-        let server = connect(config.server_url.as_deref().unwrap_or_default()).await?;
-        *engine = Some(self::engine(server, data, dir));
-    }
-    let Some(engine) = engine.as_ref() else {
-        return Err(SyncError::Unauthorized.into());
+) -> TickResult {
+    let _lock = match lock_instance(dir) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => {
+            tracing::debug!("une autre commande ftsync est en cours : tick ignoré");
+            return Ok(None);
+        }
+        Err(LockError::Io(e)) => return Err(StateError::Io(e).into()),
     };
-    let (phase, report) = tick(engine, probe, *last).await;
+    let ready = match engine.take() {
+        Some(e) => e,
+        None => self::engine(
+            connect(config.server_url.as_deref().unwrap_or_default()).await?,
+            data,
+            dir,
+        ),
+    };
+    let (phase, report) = tick(engine.insert(ready), probe, *last).await;
     *last = Some(phase);
-    report.map(|r| (phase, r))
+    report.map(|r| Some((phase, r)))
 }
 
 async fn shutdown_signal() {
@@ -252,17 +282,21 @@ async fn shutdown_signal() {
 
 fn confirm(store: &Store) -> Res<()> {
     let blocked = confirm_deletions(store)?;
-    println!("La prochaine synchro autorisera les suppressions massives.");
-    if !blocked.is_empty() {
+    if blocked.is_empty() {
+        println!("Aucune suppression bloquée.");
+    } else {
         let names: Vec<_> = blocked.into_iter().map(collection_name).collect();
-        println!("Collections concernées : {}.", names.join(", "));
+        println!(
+            "La prochaine synchro supprimera dans : {}.",
+            names.join(", ")
+        );
     }
     Ok(())
 }
 
 fn logout(config: &Config) -> Res<()> {
     KeyringStore {
-        account: server_url(config)?.to_owned(),
+        account: normalize_url(server_url(config)?).to_owned(),
     }
     .clear()?;
     println!("Déconnecté. L'état local est conservé.");

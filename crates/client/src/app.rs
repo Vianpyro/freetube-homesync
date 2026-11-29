@@ -6,7 +6,7 @@ use ftsync_core::merge::Change;
 use ftsync_core::model::Collection;
 
 use crate::config::{Config, ConfigError};
-use crate::engine::Report;
+use crate::engine::{EngineError, Report};
 use crate::server::{SyncError, TokenSource};
 use crate::state::{State, StateError, Store};
 use crate::sync::Phase;
@@ -42,14 +42,23 @@ pub fn resolve_data_dir(config: &Config, candidates: &[PathBuf]) -> Result<PathB
         })
 }
 
-/// The URL rules of `Config`: https, or http on loopback, no credentials.
+/// The server URL without one trailing `/`: the form kept in the config and used as the
+/// keychain account, so every command finds the same entry.
+pub fn normalize_url(url: &str) -> &str {
+    url.strip_suffix('/').unwrap_or(url)
+}
+
+/// The URL rules of `Config`: https, or http on loopback, no credentials. Returns the
+/// normalized URL.
 ///
 /// # Errors
 /// `Invalid` naming the rule.
-pub fn check_url(url: &str) -> Result<(), ConfigError> {
+pub fn check_url(url: &str) -> Result<String, ConfigError> {
+    let url = normalize_url(url);
     let mut table = toml::Table::new();
     table.insert("server_url".into(), url.into());
-    Config::parse(&table.to_string()).map(drop)
+    Config::parse(&table.to_string())?;
+    Ok(url.to_owned())
 }
 
 /// Writes `server_url` into the config file, keeping its other keys. The file is parsed and
@@ -69,7 +78,7 @@ pub fn save_server_url(path: &Path, url: &str) -> Result<(), ConfigError> {
     };
     let invalid = |e: &dyn std::fmt::Display| ConfigError::Invalid(e.to_string());
     let mut table: toml::Table = toml::from_str(&text).map_err(|e| invalid(&e))?;
-    table.insert("server_url".into(), url.into());
+    table.insert("server_url".into(), normalize_url(url).into());
     let out = toml::to_string(&table).map_err(|e| invalid(&e))?;
     Config::parse(&out)?;
     if let Some(parent) = path.parent() {
@@ -78,14 +87,17 @@ pub fn save_server_url(path: &Path, url: &str) -> Result<(), ConfigError> {
     std::fs::write(path, out).map_err(io)
 }
 
-/// Allows the next sync to delete what the guard blocked; returns those collections.
+/// Allows the next sync to delete what the guard blocked; returns those collections. With
+/// nothing blocked it changes nothing: a standing permission would defeat the guard.
 ///
 /// # Errors
 /// Any `StateError` from loading or saving.
 pub fn confirm_deletions(store: &Store) -> Result<Vec<Collection>, StateError> {
     let (mut state, base) = store.load()?;
-    state.allow_deletions_once = true;
-    store.save(&state, &base)?;
+    if !state.blocked.is_empty() {
+        state.allow_deletions_once = true;
+        store.save(&state, &base)?;
+    }
     Ok(state.blocked)
 }
 
@@ -128,7 +140,12 @@ fn local_time(ms: i64) -> String {
     )
 }
 
-/// One line per tick: what moved, and the collections the guard holds back.
+/// Whether a tick did anything worth a line.
+pub fn has_news(report: &Report) -> bool {
+    (report.pushed, report.pulled, report.held) != (0, 0, 0) || report.applied
+}
+
+/// What a tick moved.
 pub fn format_report(phase: Phase, report: &Report) -> String {
     let mut out = format!(
         "Envoyés : {}, reçus : {}, écartés : {}.",
@@ -137,16 +154,63 @@ pub fn format_report(phase: Phase, report: &Report) -> String {
     if report.applied {
         out.push_str(" Écrits dans FreeTube.");
     } else if phase == Phase::Running && report.pulled > 0 {
-        out.push_str(" FreeTube est ouvert : écriture à sa fermeture.");
-    }
-    if !report.blocked.is_empty() {
-        let names: Vec<_> = report.blocked.iter().map(|c| collection_name(*c)).collect();
-        out.push_str(&format!(
-            " Suppressions bloquées ({}) : lancez `ftsync confirm-deletions` pour autoriser.",
-            names.join(", ")
-        ));
+        out.push_str(WRITE_ON_CLOSE);
     }
     out
+}
+
+/// What `run`'s tick produced; `None` when the tick was skipped.
+pub type TickResult = Result<Option<(Phase, Report)>, EngineError>;
+
+/// The line `run` prints for a tick, if it did anything.
+pub fn tick_line(result: &TickResult) -> Option<String> {
+    match result {
+        Ok(Some((phase, report))) if has_news(report) => Some(format_report(*phase, report)),
+        _ => None,
+    }
+}
+
+/// The collections a tick found blocked.
+pub fn blocked_in(result: &TickResult) -> &[Collection] {
+    match result {
+        Ok(Some((_, report))) => &report.blocked,
+        _ => &[],
+    }
+}
+
+/// What `sync` prints: the report and the blocked notice, or the write-on-close notice when
+/// FreeTube opened mid-sync (not a failure).
+///
+/// # Errors
+/// Any other `EngineError`.
+pub fn format_tick(
+    phase: Phase,
+    result: Result<Report, EngineError>,
+) -> Result<String, EngineError> {
+    match result {
+        Err(EngineError::FreeTubeRunning) => Ok(WRITE_ON_CLOSE.trim_start().to_owned()),
+        Err(e) => Err(e),
+        Ok(report) => {
+            let mut out = format_report(phase, &report);
+            if !report.blocked.is_empty() {
+                out.push('\n');
+                out.push_str(&format_blocked(&report.blocked));
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Shown when FreeTube opened between the probe and the write.
+pub const WRITE_ON_CLOSE: &str = " FreeTube est ouvert : écriture à sa fermeture.";
+
+/// The guard's notice for the collections it holds back.
+pub fn format_blocked(blocked: &[Collection]) -> String {
+    let names: Vec<_> = blocked.iter().map(|c| collection_name(*c)).collect();
+    format!(
+        "Suppressions bloquées ({}) : lancez `ftsync confirm-deletions` pour autoriser.",
+        names.join(", ")
+    )
 }
 
 /// What `ftsync status` prints. Keys and collections only, never a document's content.
@@ -266,6 +330,15 @@ mod tests {
     }
 
     #[test]
+    fn confirm_deletions_with_nothing_blocked_changes_nothing() {
+        let (_t, store, _) = state();
+        assert!(confirm_deletions(&store).unwrap().is_empty());
+        assert!(!store.dir.join("state.json").exists());
+        let (st, _) = store.load().unwrap();
+        assert!(!st.allow_deletions_once);
+    }
+
+    #[test]
     fn data_dir_is_configured_else_first_existing_candidate() {
         let t = tempfile::tempdir().unwrap();
         let missing = t.path().join("missing");
@@ -300,7 +373,7 @@ mod tests {
             Some("https://a.example")
         );
         std::fs::write(&path, "# note\npoll_secs = 7\n").unwrap();
-        save_server_url(&path, "https://b.example").unwrap();
+        save_server_url(&path, "https://b.example/").unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!(
             (c.poll_secs, c.server_url.as_deref()),
@@ -346,7 +419,7 @@ mod tests {
                 Phase::Closed,
                 &Report {
                     applied: true,
-                    ..r_clone(&r)
+                    ..r.clone()
                 }
             )
             .ends_with("Écrits dans FreeTube.")
@@ -354,29 +427,88 @@ mod tests {
         assert!(format_report(Phase::Running, &r).contains("à sa fermeture"));
         let quiet = Report::default();
         assert!(!format_report(Phase::Running, &quiet).contains("fermeture"));
-        let blocked = Report {
-            blocked: vec![Collection::Playlists, Collection::History],
-            ..quiet
-        };
-        let text = format_report(Phase::Closed, &blocked);
+        assert!(!has_news(&quiet));
+        for news in [
+            Report {
+                pushed: 1,
+                ..r.clone()
+            },
+            Report {
+                pulled: 1,
+                ..quiet.clone()
+            },
+            Report {
+                held: 1,
+                ..quiet.clone()
+            },
+            Report {
+                applied: true,
+                ..quiet.clone()
+            },
+        ] {
+            assert!(has_news(&news), "{news:?}");
+        }
+        let text = format_blocked(&[Collection::Playlists, Collection::History]);
         assert!(
             text.contains("(playlists, history)") && text.contains("confirm-deletions"),
             "{text}"
         );
     }
 
-    fn r_clone(r: &Report) -> Report {
-        Report {
-            pushed: r.pushed,
-            pulled: r.pulled,
-            held: r.held,
+    #[test]
+    fn tick_lines_and_blocked_notices() {
+        let busy: TickResult = Ok(None);
+        assert!(tick_line(&busy).is_none() && blocked_in(&busy).is_empty());
+        let failed: TickResult = Err(EngineError::EpochChanged);
+        assert!(tick_line(&failed).is_none() && blocked_in(&failed).is_empty());
+        let idle: TickResult = Ok(Some((Phase::Closed, Report::default())));
+        assert!(tick_line(&idle).is_none());
+        let busy_day = Report {
+            pushed: 1,
+            blocked: vec![Collection::History],
             ..Report::default()
-        }
+        };
+        let result: TickResult = Ok(Some((Phase::Closed, busy_day)));
+        assert_eq!(
+            tick_line(&result).unwrap(),
+            "Envoyés : 1, reçus : 0, écartés : 0."
+        );
+        assert_eq!(blocked_in(&result), [Collection::History]);
     }
 
     #[test]
-    fn check_url_applies_the_config_rules() {
-        assert!(check_url("https://a.example").is_ok());
+    fn sync_output() {
+        let r = Report {
+            blocked: vec![Collection::History],
+            ..Report::default()
+        };
+        let text = format_tick(Phase::Closed, Ok(r)).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].starts_with("Suppressions bloquées"));
+        let plain = format_tick(Phase::Closed, Ok(Report::default())).unwrap();
+        assert_eq!(plain.lines().count(), 1);
+        assert_eq!(
+            format_tick(Phase::Closed, Err(EngineError::FreeTubeRunning)).unwrap(),
+            "FreeTube est ouvert : écriture à sa fermeture."
+        );
+        assert!(matches!(
+            format_tick(Phase::Closed, Err(EngineError::EpochChanged)),
+            Err(EngineError::EpochChanged)
+        ));
+    }
+
+    #[test]
+    fn check_url_applies_the_config_rules_and_trims_one_slash() {
+        assert_eq!(check_url("https://a.example").unwrap(), "https://a.example");
+        assert_eq!(
+            check_url("https://a.example/").unwrap(),
+            "https://a.example"
+        );
+        assert_eq!(
+            check_url("https://a.example//").unwrap(),
+            "https://a.example/"
+        );
         assert!(check_url("http://127.0.0.1:8080").is_ok());
         assert!(matches!(
             check_url("http://a.example"),
