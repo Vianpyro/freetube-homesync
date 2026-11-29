@@ -128,27 +128,33 @@ pub fn apply_pulled(entries: &mut Entries, changes: &[Change]) {
     }
 }
 
+/// Entries every FreeTube install recreates (the protected playlists, the `allChannels`
+/// profile): a reinstall keeps them, so they say nothing about mass deletions.
+fn recreated(key: &EntryKey, doc: &Value) -> bool {
+    match key.collection {
+        Collection::Playlists => doc["protected"] == true,
+        Collection::Profiles => key.id == "allChannels",
+        _ => false,
+    }
+}
+
 /// Collections whose every `base` entry is deleted, or with at least `min_entries` in `base`
-/// whose deletions exceed `max_ratio` of them.
+/// whose deletions exceed `max_ratio` of them. Entries a reinstall recreates are not counted.
 pub fn mass_deletions(
     base: &Entries,
     diff: &[(EntryKey, Option<Value>)],
     min_entries: usize,
     max_ratio: f64,
 ) -> Vec<Collection> {
-    let count = |it: &mut dyn Iterator<Item = Collection>| {
-        it.fold(BTreeMap::new(), |mut m, c| {
-            *m.entry(c).or_insert(0usize) += 1;
-            m
-        })
+    let count = |it: &mut dyn Iterator<Item = &EntryKey>| {
+        it.filter(|k| !base.get(*k).is_some_and(|doc| recreated(k, doc)))
+            .fold(BTreeMap::new(), |mut m, k| {
+                *m.entry(k.collection).or_insert(0usize) += 1;
+                m
+            })
     };
-    let totals = count(&mut base.keys().map(|k| k.collection));
-    let deleted = count(
-        &mut diff
-            .iter()
-            .filter(|(_, d)| d.is_none())
-            .map(|(k, _)| k.collection),
-    );
+    let totals = count(&mut base.keys());
+    let deleted = count(&mut diff.iter().filter(|(_, d)| d.is_none()).map(|(k, _)| k));
     totals
         .into_iter()
         .filter(|(c, n)| {
@@ -419,6 +425,36 @@ mod tests {
         );
         assert!(mass_deletions(&base, &deleting(Collection::Playlists, 1), 20, 0.5).is_empty());
         assert!(mass_deletions(&Entries::new(), &[], 20, 0.5).is_empty());
+    }
+
+    #[test]
+    fn entries_a_reinstall_recreates_do_not_count() {
+        let mut base = base_of(Collection::Playlists, 2);
+        let fav = key(Collection::Playlists, "favorites");
+        base.insert(fav.clone(), json!({"protected": true}));
+        base.insert(
+            key(Collection::Playlists, "mine"),
+            json!({"protected": false}),
+        );
+        base.insert(key(Collection::Profiles, "allChannels"), json!({}));
+        base.insert(key(Collection::Profiles, "kids"), json!({}));
+        let mut d = deleting(Collection::Playlists, 2);
+        d.push((key(Collection::Playlists, "mine"), None));
+        d.push((key(Collection::Profiles, "kids"), None));
+        assert_eq!(
+            mass_deletions(&base, &d, 20, 0.5),
+            [Collection::Playlists, Collection::Profiles]
+        );
+        // deleting a recreated entry alone empties nothing
+        let d = [
+            (key(Collection::Profiles, "allChannels"), None),
+            (fav, None),
+        ];
+        assert!(mass_deletions(&base, &d, 20, 0.5).is_empty());
+        // `allChannels` is special only as a profile
+        let other: Entries = [(key(Collection::History, "allChannels"), json!({}))].into();
+        let d = [(key(Collection::History, "allChannels"), None)];
+        assert_eq!(mass_deletions(&other, &d, 20, 0.5), [Collection::History]);
     }
 
     #[test]
