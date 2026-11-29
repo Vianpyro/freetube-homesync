@@ -31,7 +31,6 @@ fn ftsync(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ftsync"));
     c.env("XDG_CONFIG_HOME", home.join("cfg"))
         .env("HOME", home)
-        .env("FTSYNC_LOCK_WAIT_MS", "300")
         .env_remove("RUST_LOG");
     c
 }
@@ -62,46 +61,6 @@ fn config_dir(home: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn one_shot_commands_give_up_with_2_when_the_lock_stays_held() {
-    let t = home(Some(DEAD));
-    let _held = lock_instance(&config_dir(t.path())).unwrap();
-    for args in [
-        &["sync"][..],
-        &["confirm-deletions"],
-        &["logout"],
-        &["login", DEAD],
-    ] {
-        let out = run(t.path(), args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(
-            text(&out.stderr).contains("Une autre instance de ftsync est déjà en cours."),
-            "{args:?}"
-        );
-    }
-    assert!(
-        run(t.path(), &["status"]).status.success(),
-        "status never locks"
-    );
-}
-
-#[test]
-fn a_one_shot_command_waits_for_the_lock_and_then_succeeds() {
-    let t = home(None);
-    let held = lock_instance(&config_dir(t.path())).unwrap();
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        drop(held);
-    });
-    let out = ftsync(t.path())
-        .env("FTSYNC_LOCK_WAIT_MS", "20000")
-        .arg("confirm-deletions")
-        .output()
-        .unwrap();
-    releaser.join().unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-}
-
-#[test]
 fn confirm_deletions_with_nothing_blocked_does_nothing() {
     let t = home(None);
     let out = run(t.path(), &["confirm-deletions"]);
@@ -128,7 +87,7 @@ fn confirm_deletions_names_the_blocked_collections() {
 #[test]
 fn commands_need_a_server() {
     let t = home(None);
-    for cmd in ["sync", "run", "logout"] {
+    for cmd in ["sync", "logout"] {
         let out = run(t.path(), &[cmd]);
         assert_eq!(out.status.code(), Some(1), "{cmd}");
         assert!(text(&out.stderr).contains("ftsync login"), "{cmd}");

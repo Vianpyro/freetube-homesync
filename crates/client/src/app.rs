@@ -6,7 +6,7 @@ use ftsync_core::merge::Change;
 use ftsync_core::model::Collection;
 
 use crate::auth::AuthError;
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, current_os, freetube_data_dir_candidates};
 use crate::engine::{EngineError, Report};
 use crate::server::{SyncError, TokenSource};
 use crate::state::{State, StateError, Store};
@@ -35,6 +35,17 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// FreeTube's folder for the current user (see `resolve_data_dir`).
+///
+/// # Errors
+/// `NoDataDir` when none exists.
+pub fn user_data_dir(config: &Config) -> Result<PathBuf, NoDataDir> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let candidates =
+        freetube_data_dir_candidates(current_os(), &home, dirs::config_dir().as_deref());
+    resolve_data_dir(config, &candidates)
 }
 
 /// `data_dir` from the config, else the first candidate that exists.
@@ -170,25 +181,6 @@ pub fn format_report(phase: Phase, report: &Report) -> String {
         out.push_str(WRITE_ON_CLOSE);
     }
     out
-}
-
-/// What `run`'s tick produced; `None` when the tick was skipped.
-pub type TickResult = Result<Option<(Phase, Report)>, EngineError>;
-
-/// The line `run` prints for a tick, if it did anything.
-pub fn tick_line(result: &TickResult) -> Option<String> {
-    match result {
-        Ok(Some((phase, report))) if has_news(report) => Some(format_report(*phase, report)),
-        _ => None,
-    }
-}
-
-/// The collections a tick found blocked.
-pub fn blocked_in(result: &TickResult) -> &[Collection] {
-    match result {
-        Ok(Some((_, report))) => &report.blocked,
-        _ => &[],
-    }
 }
 
 /// What `sync` prints: the report and the blocked notice, or the write-on-close notice when
@@ -481,27 +473,6 @@ mod tests {
             text.contains("(playlists, history)") && text.contains("confirm-deletions"),
             "{text}"
         );
-    }
-
-    #[test]
-    fn tick_lines_and_blocked_notices() {
-        let busy: TickResult = Ok(None);
-        assert!(tick_line(&busy).is_none() && blocked_in(&busy).is_empty());
-        let failed: TickResult = Err(EngineError::EpochChanged);
-        assert!(tick_line(&failed).is_none() && blocked_in(&failed).is_empty());
-        let idle: TickResult = Ok(Some((Phase::Closed, Report::default())));
-        assert!(tick_line(&idle).is_none());
-        let busy_day = Report {
-            pushed: 1,
-            blocked: vec![Collection::History],
-            ..Report::default()
-        };
-        let result: TickResult = Ok(Some((Phase::Closed, busy_day)));
-        assert_eq!(
-            tick_line(&result).unwrap(),
-            "Envoyés : 1, reçus : 0, écartés : 0."
-        );
-        assert_eq!(blocked_in(&result), [Collection::History]);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 pub mod app;
 pub mod auth;
 pub mod batch;
+pub mod cli;
 pub mod config;
+pub mod daemon;
 pub mod datadir;
 pub mod engine;
 pub mod lock;

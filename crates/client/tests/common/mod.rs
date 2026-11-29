@@ -3,6 +3,8 @@
 // Each test binary uses only some of these doubles.
 #![allow(dead_code)]
 
+pub mod idp;
+
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{

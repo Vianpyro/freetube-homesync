@@ -57,12 +57,6 @@ pub fn lock_instance_wait(dir: &Path, wait: Duration) -> Result<InstanceLock, Lo
     }
 }
 
-/// The wait from `FTSYNC_LOCK_WAIT_MS` (milliseconds; meant for tests), else `DEFAULT_WAIT`.
-pub fn lock_wait(env: Option<&str>) -> Duration {
-    env.and_then(|v| v.parse().ok())
-        .map_or(DEFAULT_WAIT, Duration::from_millis)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,13 +95,5 @@ mod tests {
         });
         assert!(lock_instance_wait(t.path(), Duration::from_secs(10)).is_ok());
         releaser.join().unwrap();
-    }
-
-    #[test]
-    fn wait_comes_from_the_environment_or_defaults_to_a_minute() {
-        assert_eq!(lock_wait(None), DEFAULT_WAIT);
-        assert_eq!(lock_wait(Some("junk")), DEFAULT_WAIT);
-        assert_eq!(lock_wait(Some("250")), Duration::from_millis(250));
-        assert_eq!(DEFAULT_WAIT, Duration::from_secs(60));
     }
 }

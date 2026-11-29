@@ -39,14 +39,13 @@ pub enum Outcome {
     LoginRequired,
 }
 
-/// FreeTube starting between the probe and the write is not a failure.
-pub fn classify<T>(result: &Result<T, EngineError>) -> Outcome {
-    match result {
-        Ok(_) | Err(EngineError::FreeTubeRunning) => Outcome::Success,
-        Err(EngineError::Sync(SyncError::Unauthorized | SyncError::Forbidden)) => {
-            Outcome::LoginRequired
-        }
-        Err(_) => Outcome::Transient,
+/// What a failed tick means for the next one. FreeTube starting between the probe and the
+/// write is not a failure.
+pub fn classify(error: &EngineError) -> Outcome {
+    match error {
+        EngineError::FreeTubeRunning => Outcome::Success,
+        EngineError::Sync(SyncError::Unauthorized | SyncError::Forbidden) => Outcome::LoginRequired,
+        _ => Outcome::Transient,
     }
 }
 
@@ -94,9 +93,7 @@ mod tests {
 
     #[test]
     fn errors_are_classified() {
-        let ok: Result<Report, EngineError> = Ok(Report::default());
-        assert_eq!(classify(&ok), Outcome::Success);
-        let e = |e: EngineError| classify::<Report>(&Err(e));
+        let e = |e: EngineError| classify(&e);
         assert_eq!(e(EngineError::FreeTubeRunning), Outcome::Success);
         for s in [SyncError::Unauthorized, SyncError::Forbidden] {
             assert_eq!(e(s.into()), Outcome::LoginRequired);
