@@ -270,9 +270,9 @@ pub async fn tick<D, S, P>(engine: &Engine<D, S>, probe: &P, last: Option<Phase>
 ```
 `tick` : FreeTube ouvert → `observe` ; fermé → `apply` ; passage ouvert→fermé → `apply` immédiat. `run` appelle `tick` toutes les `poll_secs` s ; erreurs réseau → délai doublé jusqu'à 15 min, retour à `poll_secs` au premier succès. `status` affiche : serveur, dernière synchro, nombre en attente, `held` (clé et raison, jamais le contenu), `blocked`. Journaux `tracing` sans jeton ni contenu.
 
-- [ ] **Step 1: Tests** : `tick_observes_while_running`, `tick_applies_on_close`, `backoff_doubles_and_resets` (fonction pure `next_delay(current, ok) -> Duration`), `status_never_prints_doc_content`.
-- [ ] **Step 2–4:** RED → GREEN, portes (`main.rs` reste mince).
-- [ ] **Step 5:** `git commit -m "feat(client): ftsync CLI with login, sync, run, status"`
+- [x] **Step 1: Tests** : `tick_observes_while_running`, `tick_applies_on_close`, `backoff_doubles_and_resets` (fonction pure `next_delay(current, ok) -> Duration`), `status_never_prints_doc_content`.
+- [x] **Step 2–4:** RED → GREEN, portes (`main.rs` reste mince).
+- [x] **Step 5:** `git commit -m "feat(client): ftsync CLI with login, sync, run, status"`
 
 ---
 
