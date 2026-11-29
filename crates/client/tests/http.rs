@@ -132,7 +132,7 @@ async fn redirect_is_not_followed() {
     let server = HttpServer::new(&url, Tokens::default()).unwrap();
     assert!(matches!(
         server.push(&[change()]).await,
-        Err(SyncError::Server(307))
+        Err(SyncError::Unreachable(m)) if m == "redirect: configure the final URL"
     ));
     assert!(
         elsewhere.requests("/stolen").is_empty(),
@@ -249,4 +249,37 @@ async fn push_sends_version_and_changes() {
             changes: sent
         }
     );
+}
+
+#[tokio::test]
+async fn info_refused_or_redirected_is_unreachable_not_a_lost_login() {
+    let (stub, server) = setup().await;
+    for (status, expect) in [
+        (401u16, "refused by a proxy (401)"),
+        (403, "refused by a proxy (403)"),
+        (302, "redirect: configure the final URL"),
+        (308, "redirect: configure the final URL"),
+    ] {
+        stub.reply("/v1/config", status, "{}");
+        let err = server.info().await.unwrap_err();
+        assert!(
+            matches!(&err, SyncError::Unreachable(m) if m == expect),
+            "status {status}: {err:?}"
+        );
+    }
+    stub.reply("/v1/config", 503, "{}");
+    assert!(matches!(server.info().await, Err(SyncError::Server(503))));
+    // Authenticated endpoints keep their meaning.
+    stub.reply("/v1/changes", 401, "{}");
+    assert!(matches!(
+        server.pull(0, 1).await,
+        Err(SyncError::Unauthorized)
+    ));
+    stub.reply("/v1/changes", 403, "{}");
+    assert!(matches!(server.pull(0, 1).await, Err(SyncError::Forbidden)));
+    stub.reply("/v1/changes", 301, "{}");
+    assert!(matches!(
+        server.pull(0, 1).await,
+        Err(SyncError::Unreachable(_))
+    ));
 }

@@ -116,6 +116,9 @@ async fn send<R: DeserializeOwned>(req: RequestBuilder) -> Result<R, SyncError> 
 fn check(status: StatusCode) -> Result<(), SyncError> {
     match status.as_u16() {
         200..=299 => Ok(()),
+        300..=399 => Err(SyncError::Unreachable(
+            "redirect: configure the final URL".into(),
+        )),
         401 => Err(SyncError::Unauthorized),
         403 => Err(SyncError::Forbidden),
         408 => Err(SyncError::Unreachable("request timed out (408)".into())),
@@ -126,9 +129,21 @@ fn check(status: StatusCode) -> Result<(), SyncError> {
     }
 }
 
+/// `GET /v1/config` carries no token: a 401 or 403 there comes from something in front of the
+/// server, which a new login cannot fix.
+fn anonymous(e: SyncError) -> SyncError {
+    match e {
+        SyncError::Unauthorized => SyncError::Unreachable("refused by a proxy (401)".into()),
+        SyncError::Forbidden => SyncError::Unreachable("refused by a proxy (403)".into()),
+        e => e,
+    }
+}
+
 impl<T: TokenSource> SyncServer for HttpServer<T> {
     async fn info(&self) -> Result<ServerInfo, SyncError> {
-        send(self.http.get(format!("{}/v1/config", self.base_url))).await
+        send(self.http.get(format!("{}/v1/config", self.base_url)))
+            .await
+            .map_err(anonymous)
     }
 
     async fn push(&self, changes: &[Change]) -> Result<PushResponse, SyncError> {
