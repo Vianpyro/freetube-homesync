@@ -33,6 +33,8 @@ pub struct Mem {
     pub broken: Arc<AtomicBool>,
     /// Writes to `Slot::Access` fail, like a token too large for the Windows Credential Manager.
     pub refuse_access: Arc<AtomicBool>,
+    /// Every write fails, like a session without a usable keychain.
+    pub read_only: Arc<AtomicBool>,
 }
 
 impl Mem {
@@ -61,6 +63,9 @@ impl SecretStore for Mem {
         Ok(self.slot(slot))
     }
     fn set(&self, slot: Slot, v: &str) -> Result<(), AuthError> {
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(AuthError::Store("no keychain".into()));
+        }
         if slot == Slot::Access && self.refuse_access.load(Ordering::SeqCst) {
             return Err(AuthError::Store("too large".into()));
         }

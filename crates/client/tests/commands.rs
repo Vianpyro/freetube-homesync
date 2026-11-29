@@ -130,6 +130,23 @@ async fn run(cmd: Cmd, d: &Dirs, host: &TestHost) -> Result<String, CliError> {
     execute(cmd, &d.paths, host).await
 }
 
+/// `ftsync login`, on a callback port free right now: logins run in parallel tests.
+async fn login(url: &str, d: &Dirs, host: &TestHost) -> Result<String, CliError> {
+    let text = std::fs::read_to_string(&d.paths.config).unwrap();
+    let mut table: toml::Table = toml::from_str(&text).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    table.insert("callback_port".into(), i64::from(port).into());
+    std::fs::write(&d.paths.config, toml::to_string(&table).unwrap()).unwrap();
+    let cmd = Cmd::Login {
+        server_url: url.into(),
+    };
+    run(cmd, d, host).await
+}
+
 #[tokio::test]
 async fn one_shot_commands_give_up_when_the_lock_stays_held() {
     let d = dirs("server_url = \"http://127.0.0.1:9\"");
@@ -171,14 +188,7 @@ async fn login_then_sync_then_logout() {
     let d = dirs("poll_secs = 7\n");
     let host = TestHost::default();
 
-    let out = run(
-        Cmd::Login {
-            server_url: format!("{url}/"),
-        },
-        &d,
-        &host,
-    )
-    .await;
+    let out = login(&format!("{url}/"), &d, &host).await;
     assert_eq!(out.unwrap(), format!("Connecté à {url}."));
     assert!(
         matches!(&host.printed()[..], [Line::Out(l)] if l.starts_with("Ouvrez ce lien pour vous connecter : http")),
@@ -365,4 +375,44 @@ async fn locked_tick_connects_once_and_skips_while_locked() {
     std::fs::write(&file, "").unwrap();
     let r = locked_tick(&file, &mut slot, &mut last, connect).await;
     assert!(matches!(r, Err(TickError::Engine(_))));
+}
+
+#[tokio::test]
+async fn logging_in_to_another_server_starts_over() {
+    let (_idp, info) = idp().await;
+    let (_a, a) = server(&info.issuer).await;
+    let (_b, b) = server(&info.issuer).await;
+    let d = dirs("");
+    let host = TestHost::default();
+    host.data.0.put(
+        FileKind::Settings,
+        json!({"_id": "baseTheme", "value": "dark"}),
+    );
+    login(&a, &d, &host).await.unwrap();
+    run(Cmd::Sync, &d, &host).await.unwrap();
+    let synced = || {
+        let (state, base) = d.paths.store().load().unwrap();
+        (state.first_sync_done, base.len())
+    };
+    assert_eq!(synced(), (true, 1));
+
+    login(&a, &d, &host).await.unwrap();
+    assert_eq!(synced(), (true, 1), "the same server keeps the state");
+    login(&b, &d, &host).await.unwrap();
+    assert_eq!(synced(), (false, 0));
+    assert_eq!(d.paths.store().load().unwrap().0.cursor, 0);
+}
+
+#[tokio::test]
+async fn login_checks_the_keychain_before_the_browser() {
+    let (idp, info) = idp().await;
+    let (_stub, url) = server(&info.issuer).await;
+    let d = dirs("");
+    let host = TestHost::default();
+    host.secrets.read_only.store(true, Ordering::SeqCst);
+    let err = login(&url, &d, &host).await.unwrap_err();
+    assert_eq!(err.to_string(), "secret store: no keychain");
+    assert!(host.printed().is_empty() && host.browser.lock().unwrap().is_none());
+    assert!(idp.authorize_queries.lock().unwrap().is_empty());
+    assert!(Config::load(&d.paths.config).unwrap().server_url.is_none());
 }

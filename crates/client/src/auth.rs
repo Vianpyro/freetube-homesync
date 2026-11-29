@@ -105,6 +105,9 @@ pub enum Slot {
     Refresh,
     /// The access token and its expiry as JSON, so a new process does not refresh early.
     Access,
+    /// Written and cleared before a login, to learn that the keychain works before the user
+    /// goes through the browser.
+    Probe,
 }
 
 /// Where the tokens live between runs.
@@ -153,7 +156,17 @@ fn slot_account(account: &str, slot: Slot) -> String {
     match slot {
         Slot::Refresh => account.to_owned(),
         Slot::Access => format!("{account}#access"),
+        Slot::Probe => format!("{account}#probe"),
     }
+}
+
+/// Whether `store` takes a secret, checked with `Slot::Probe`.
+///
+/// # Errors
+/// `Store` when the write or the clear is refused (no keychain, a locked one).
+pub fn check_store(store: &impl SecretStore) -> Result<(), AuthError> {
+    store.set(Slot::Probe, "probe")?;
+    store.clear(Slot::Probe)
 }
 
 fn store_error(e: keyring::Error) -> AuthError {
@@ -632,6 +645,7 @@ mod tests {
     fn access_token_has_its_own_keychain_account() {
         assert_eq!(slot_account("https://s", Slot::Refresh), "https://s");
         assert_eq!(slot_account("https://s", Slot::Access), "https://s#access");
+        assert_eq!(slot_account("https://s", Slot::Probe), "https://s#probe");
     }
 
     #[test]

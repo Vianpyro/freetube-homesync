@@ -145,10 +145,24 @@ pub fn restore(store: &Store) -> Result<Vec<Collection>, StateError> {
     let blocked = std::mem::take(&mut state.blocked);
     if !blocked.is_empty() {
         state.allow_deletions.clear();
-        start_over(&mut state);
-        store.save(&state, &Entries::new())?;
+        forget_base(store, state)?;
     }
     Ok(blocked)
+}
+
+/// After a login to another server: what this device synced with the old one says nothing
+/// about the new one, so the next sync is a first sync against an empty base.
+///
+/// # Errors
+/// Any `StateError` from loading or saving.
+pub fn server_changed(store: &Store) -> Result<(), StateError> {
+    forget_base(store, store.load()?.0)
+}
+
+/// The next sync is a first sync (the server wins) against an empty base.
+fn forget_base(store: &Store, mut state: State) -> Result<(), StateError> {
+    start_over(&mut state);
+    store.save(&state, &Entries::new())
 }
 
 /// For the anonymous `GET /v1/config` that precedes any login.

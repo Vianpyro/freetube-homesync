@@ -7,9 +7,9 @@ use tokio::sync::watch;
 
 use crate::app::{
     Anonymous, NoDataDir, check_url, collection_name, confirm_deletions, format_status,
-    format_tick, login_failure, now_ms, restore, save_server_url,
+    format_tick, login_failure, now_ms, restore, save_server_url, server_changed,
 };
-use crate::auth::{self, OidcTokens, SecretStore};
+use crate::auth::{self, OidcTokens, SecretStore, check_store};
 use crate::config::{Config, ConfigError, client_dir, state_dir};
 use crate::daemon::{self, Line, Session, TickError, TickResult, Ticker, locked_tick};
 use crate::datadir::DataDir;
@@ -176,6 +176,8 @@ async fn login(
     host: &impl Host,
 ) -> Result<String, CliError> {
     let url = check_url(url)?;
+    let store = host.secret_store(&url);
+    check_store(&store)?;
     let info = HttpServer::new(&url, Anonymous)?.info().await?;
     let open = |link: &str| {
         host.print(Line::Out(format!(
@@ -183,9 +185,12 @@ async fn login(
         )));
         host.open_browser(link)
     };
-    OidcTokens::login(&info, host.secret_store(&url), config.callback_port, open)
+    OidcTokens::login(&info, store, config.callback_port, open)
         .await
         .map_err(login_failure)?;
+    if config.server_url.as_deref() != Some(&*url) {
+        server_changed(&paths.store())?;
+    }
     save_server_url(&paths.config, &url)?;
     Ok(format!("Connecté à {url}."))
 }
