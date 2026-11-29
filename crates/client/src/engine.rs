@@ -154,8 +154,15 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         }
         self.data.write_all(&files)?;
         if probe.running() {
+            // FreeTube may keep these values while `pending` moves on: remember them.
+            state.written = changes
+                .iter()
+                .map(|c| (c.key.clone(), c.doc.clone()))
+                .collect();
+            self.store.save(state, base)?;
             return Ok(false);
         }
+        state.written.clear();
         for c in changes {
             state.pending.remove(&c.key);
         }
@@ -298,13 +305,20 @@ fn detect(
     now: i64,
     phase: Phase,
 ) -> (Vec<Collection>, Vec<EntryKey>) {
-    let (d, written) = split_written(&state.pending, &state.outbox, diff(base, local));
+    let (d, written) = split_written(state, diff(base, local), phase);
     let kept = match phase {
-        Phase::Running => written,
+        Phase::Running => written.into_iter().map(|(k, _)| k).collect(),
         Phase::Closed => {
-            for k in &written {
-                state.pending.remove(k);
+            for (k, doc) in written {
+                if state
+                    .pending
+                    .get(&k)
+                    .is_some_and(|c| same_doc(&c.doc, &doc))
+                {
+                    state.pending.remove(&k);
+                }
             }
+            state.written.clear();
             Vec::new()
         }
     };
@@ -322,24 +336,26 @@ fn detect(
     (blocked, kept)
 }
 
-/// Splits off the local values equal to their pending one: not edits, re-pushing one would
-/// restamp it. FreeTube closed, such a value is that remote change already written (an apply
-/// aborted after FreeTube loaded the files), and it is absorbed. FreeTube running, it may
-/// also be FreeTube's own older copy, compacted back over the write later: it is left for the
-/// closed phase to decide. A queued key is never split off: the user went back to that value,
-/// and the queued edit must be replaced, not sent.
-fn split_written(
-    pending: &BTreeMap<EntryKey, Change>,
-    outbox: &BTreeMap<EntryKey, Change>,
-    d: Diff,
-) -> (Diff, Vec<EntryKey>) {
+/// Splits off the local values an apply wrote: not edits, re-pushing one would restamp it
+/// (or bring a deleted entry back). Such a value equals what an aborted apply wrote
+/// (`State::written`), which FreeTube may have loaded and kept while `pending` moved on; with
+/// FreeTube closed it may also equal its `pending` value. The split-off values are absorbed
+/// with FreeTube closed; while it runs they are left out, their base kept: FreeTube may yet
+/// compact its older copy back over them. A queued key is never split off: the user went back
+/// to that value, and the queued edit must be replaced, not sent.
+fn split_written(state: &State, d: Diff, phase: Phase) -> (Diff, Diff) {
     let (written, edits): (Diff, Diff) = d.into_iter().partition(|(k, doc)| {
-        !outbox.contains_key(k)
-            && pending
-                .get(k)
-                .is_some_and(|c| without_id(&c.doc) == without_id(doc))
+        let was_written = state.written.get(k).is_some_and(|w| same_doc(w, doc));
+        let is_pending =
+            phase == Phase::Closed && state.pending.get(k).is_some_and(|c| same_doc(&c.doc, doc));
+        !state.outbox.contains_key(k) && (was_written || is_pending)
     });
-    (edits, written.into_iter().map(|(k, _)| k).collect())
+    (edits, written)
+}
+
+/// Equal but for the top-level `_id`.
+fn same_doc(a: &Option<Value>, b: &Option<Value>) -> bool {
+    without_id(a) == without_id(b)
 }
 
 /// `rebuild` gives a doc the local `_id`, which may not be the one it was received with.

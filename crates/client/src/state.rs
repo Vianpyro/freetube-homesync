@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use ftsync_core::merge::Change;
 use ftsync_core::model::{Collection, Entries, EntryKey};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 const VERSION: u32 = 1;
@@ -26,6 +27,11 @@ pub struct State {
     /// detection so a retry keeps its id and time (latest per key).
     #[serde(default, with = "pairs")]
     pub outbox: BTreeMap<EntryKey, Change>,
+    /// What an aborted apply left in FreeTube's files (FreeTube started right after the
+    /// write), so that seeing it later is not taken for a local edit. Cleared by a committed
+    /// write and by the next observe with FreeTube closed.
+    #[serde(default, with = "pairs")]
+    pub written: BTreeMap<EntryKey, Option<Value>>,
     /// Rejected changes: shown by `status`, never sent again.
     pub held: Vec<Change>,
     /// Collections flagged by the mass-deletion guard.
@@ -51,6 +57,7 @@ impl State {
             first_sync_done: false,
             pending: BTreeMap::new(),
             outbox: BTreeMap::new(),
+            written: BTreeMap::new(),
             held: Vec::new(),
             blocked: Vec::new(),
             allow_deletions: Vec::new(),
@@ -243,6 +250,8 @@ mod tests {
             .insert(key("a"), change("a", Some(json!({"x": 1}))));
         st.held.push(change("h", Some(json!({"y": 2}))));
         st.outbox.insert(key("o"), change("o", None));
+        st.written.insert(key("w"), None);
+        st.written.insert(key("v"), Some(json!({"v": 1})));
         st.blocked.push(Collection::Profiles);
         let mut base = Entries::new();
         base.insert(key("b"), json!({"z": [1, 2]}));

@@ -1372,3 +1372,72 @@ async fn a_refused_push_requeues_the_later_batches_too() {
     assert_eq!(e.observe().await.unwrap().refused, Some(507));
     assert_eq!(e.store.load().unwrap().0.outbox.len(), 3);
 }
+
+/// An apply that FreeTube aborted after the write of vid1 = 999 (base 10); FreeTube keeps the
+/// new file and keeps running while another device changes vid1 again.
+async fn aborted_then_changed_remotely(again: Option<Value>) -> (TempDir, TestEngine) {
+    let (t, mut e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.clock = t2;
+    assert!(!e.apply(&starts_at(3)).await.unwrap().applied);
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    e.server
+        .remote(&[from_other_device(hkey("vid1"), again, t3())]);
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!(
+        (r.pushed, r.pulled),
+        (0, 1),
+        "the written value is not an edit"
+    );
+    assert_eq!(e.server.pushed().len(), SEEDED);
+    (t, e)
+}
+
+#[tokio::test]
+async fn a_newer_remote_change_after_an_aborted_apply_is_not_overwritten() {
+    let (_t, mut e) = aborted_then_changed_remotely(Some(history("vid1", 1200))).await;
+    e.observe().await.unwrap();
+    assert_eq!(e.server.pushed().len(), SEEDED, "still not pushed");
+
+    e.clock = t4;
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (0, true));
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 1200)));
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap().changed_at, t3());
+    let (state, _) = e.store.load().unwrap();
+    assert!(state.pending.is_empty() && state.written.is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_deletion_after_an_aborted_apply_is_not_undone() {
+    let (_t, mut e) = aborted_then_changed_remotely(None).await;
+    e.clock = t4;
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (0, true));
+    assert_eq!(history_doc(&e, "h-vid1"), None);
+    assert_eq!(
+        e.server.latest(&hkey("vid1")).unwrap().doc,
+        None,
+        "not resurrected"
+    );
+    assert!(e.server.pushed().len() == SEEDED);
+}
+
+#[tokio::test]
+async fn an_edit_of_a_written_value_is_still_pushed() {
+    let (_t, mut e) = aborted_then_changed_remotely(Some(history("vid1", 1200))).await;
+    // The user watches on: a real edit over the written value.
+    e.data.put(FileKind::History, history("vid1", 1500));
+    e.clock = t4;
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.pushed, 1);
+    assert_eq!(
+        e.server.latest(&hkey("vid1")).unwrap().doc,
+        Some(history("vid1", 1500))
+    );
+}
