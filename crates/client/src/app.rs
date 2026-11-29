@@ -151,12 +151,19 @@ pub fn restore(store: &Store) -> Result<Vec<Collection>, StateError> {
 }
 
 /// After a login to another server: what this device synced with the old one says nothing
-/// about the new one, so the next sync is a first sync against an empty base.
+/// about the new one, so the next sync is a first sync against an empty base. What came from
+/// the old server (pending, held and refused changes, its epoch) goes; the local edits not
+/// yet sent (the outbox) stay, for the new server.
 ///
 /// # Errors
 /// Any `StateError` from loading or saving.
 pub fn server_changed(store: &Store) -> Result<(), StateError> {
-    forget_base(store, store.load()?.0)
+    let mut state = store.load()?.0;
+    state.pending.clear();
+    state.held.clear();
+    state.push_refused = None;
+    state.epoch = None;
+    forget_base(store, state)
 }
 
 /// The next sync is a first sync (the server wins) against an empty base.
@@ -414,6 +421,35 @@ Envoi refusé par le serveur (413)"
         let (after, _) = store.load().unwrap();
         assert_eq!(after.allow_deletions, [Collection::Playlists]);
         assert_eq!(after.blocked, [Collection::Playlists]);
+    }
+
+    #[test]
+    fn a_new_server_keeps_only_the_outbox() {
+        let (_t, store, mut st) = state();
+        let c = change(None, "vid1", Collection::History);
+        st.pending.insert(c.key.clone(), c);
+        let c = change(None, "vid2", Collection::History);
+        st.outbox.insert(c.key.clone(), c);
+        st.held.push(change(None, "vid3", Collection::History));
+        (st.push_refused, st.epoch) = (Some(413), Some(Uuid::new_v4()));
+        (st.cursor, st.first_sync_done) = (9, true);
+        let base = [(change(None, "b", Collection::History).key, json!(1))].into();
+        store.save(&st, &base).unwrap();
+        server_changed(&store).unwrap();
+        let (after, base) = store.load().unwrap();
+        assert!(base.is_empty());
+        assert_eq!(
+            after,
+            State {
+                pending: Default::default(),
+                held: Vec::new(),
+                push_refused: None,
+                epoch: None,
+                cursor: 0,
+                first_sync_done: false,
+                ..st
+            }
+        );
     }
 
     #[test]
