@@ -290,6 +290,33 @@ async fn wait_for_code(listener: TcpListener, state: String, open: impl FnOnce()
         .unwrap_or(Err(AuthError::Timeout))
 }
 
+/// The RFC 6749 §5.2 error body; `error_description` is free text and never read.
+#[derive(Deserialize, Default)]
+struct OAuthError {
+    #[serde(default)]
+    error: String,
+}
+
+/// The `error` code if it looks like one (`[a-z_]{1,40}`), so a hostile body cannot inject
+/// text into the log.
+fn loggable(code: &str) -> &str {
+    let plain =
+        (1..=40).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if plain { code } else { "unknown" }
+}
+
+/// Logs the provider's error code (the only diagnostic it gives) and keeps it out of the error.
+async fn refused(resp: reqwest::Response) -> AuthError {
+    let status = resp.status().as_u16();
+    let body: OAuthError = resp.json().await.unwrap_or_default();
+    tracing::warn!(
+        status,
+        error = loggable(&body.error),
+        "token endpoint refused the request"
+    );
+    AuthError::Rejected(status)
+}
+
 /// Never `Debug`: it holds tokens.
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -397,7 +424,7 @@ impl<S: SecretStore> OidcTokens<S> {
             .await
             .map_err(unreachable)?;
         if !resp.status().is_success() {
-            return Err(AuthError::Rejected(resp.status().as_u16()));
+            return Err(refused(resp).await);
         }
         resp.json().await.map_err(|_| AuthError::Protocol)
     }
@@ -457,6 +484,24 @@ impl<S: SecretStore> TokenSource for OidcTokens<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_oauth_error_code_is_logged() {
+        for ok in ["invalid_grant", "invalid_client", "a", &"x".repeat(40)] {
+            assert_eq!(loggable(ok), ok);
+        }
+        for bad in [
+            "",
+            &"x".repeat(41),
+            "<script>",
+            "Invalid_grant",
+            "invalid grant",
+            "invalid-grant",
+            "grant\n",
+        ] {
+            assert_eq!(loggable(bad), "unknown", "{bad:?}");
+        }
+    }
 
     #[test]
     fn only_a_missing_entry_reads_as_absent() {

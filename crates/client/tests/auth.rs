@@ -74,6 +74,8 @@ struct Knobs {
     no_refresh: bool,
     expires_in: Option<u64>,
     token_status: Option<u16>,
+    /// Body sent with `token_status` (default `{}`).
+    token_body: Option<&'static str>,
     /// Discovery answers 302 to this URL.
     discovery_redirect: Option<String>,
     /// The token endpoint answers 307 (method and body kept) to this URL.
@@ -180,9 +182,12 @@ async fn token(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String
     if let Some(to) = &idp.knobs.lock().unwrap().token_redirect {
         return (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, to.clone())]).into_response();
     }
-    if let Some(s) = idp.knobs.lock().unwrap().token_status {
-        return (StatusCode::from_u16(s).unwrap(), "{}").into_response();
+    let k = idp.knobs.lock().unwrap();
+    if let Some(s) = k.token_status {
+        let body = k.token_body.unwrap_or("{}");
+        return (StatusCode::from_u16(s).unwrap(), body).into_response();
     }
+    drop(k);
     let ok = match f["grant_type"].as_str() {
         "authorization_code" => code_ok(&idp, &f),
         "refresh_token" => {
@@ -560,6 +565,68 @@ async fn token_endpoint_statuses_map_to_sync_errors() {
         assert_eq!(format!("{err:?}"), expect, "status {status}");
     }
     assert_eq!(store.value().as_deref(), Some("rt-0"));
+}
+
+/// Everything logged on this thread while the guard lives (tests run on a current-thread runtime).
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn refused_token_request_logs_only_the_oauth_error_code() {
+    let (idp, info) = idp().await;
+    let (tokens, _) = resumed(&idp, &info).await;
+    let (logs, _guard) = Logs::capture();
+    idp.knob(|k| {
+        k.token_status = Some(400);
+        k.token_body = Some(r#"{"error":"invalid_grant","error_description":"secret stuff"}"#);
+    });
+    assert!(matches!(tokens.token().await, Err(SyncError::Unauthorized)));
+    let text = logs.text();
+    assert!(
+        text.contains("WARN") && text.contains("token endpoint refused"),
+        "{text}"
+    );
+    assert!(
+        text.contains("status=400") && text.contains("invalid_grant"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("secret stuff") && !text.contains("rt-0"),
+        "{text}"
+    );
+
+    idp.knob(|k| k.token_body = Some(r#"{"error":"<script>"}"#));
+    let _ = tokens.token().await;
+    let text = logs.text();
+    assert!(
+        text.contains("unknown") && !text.contains("<script>"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
