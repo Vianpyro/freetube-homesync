@@ -1,6 +1,6 @@
 mod common;
 
-use std::{cell::Cell, fs, sync::atomic::Ordering};
+use std::{cell::Cell, collections::VecDeque, fs, sync::atomic::Ordering};
 
 use common::{MemDataDir, StoreServer};
 use ftsync_client::{
@@ -800,6 +800,20 @@ async fn protected_playlist_survives_a_tombstone() {
     );
     let r = e.observe().await.unwrap();
     assert_eq!((r.pushed, r.pulled), (0, 0));
+
+    // A tombstone that is only dropped is still saved as gone.
+    e.server.remote(&[from_other_device(
+        pkey(Collection::Playlists, None, "pl-fav"),
+        None,
+        t3(),
+    )]);
+    e.apply(&closed()).await.unwrap();
+    assert!(e.store.load().unwrap().0.pending.is_empty());
+    assert!(
+        e.data.files.lock().unwrap()[&FileKind::Playlists]
+            .docs
+            .contains_key("pl-fav")
+    );
 }
 
 #[tokio::test]
@@ -936,7 +950,7 @@ async fn blocked_collection_file_is_not_rewritten_by_apply() {
 
     // Still blocked, still waiting: only confirming or restoring the playlists clears it.
     let r = e.apply(&closed()).await.unwrap();
-    assert_eq!((r.pushed, &r.blocked), (0, &blocked));
+    assert_eq!((r.pushed, r.applied, &r.blocked), (0, false, &blocked));
     assert!(
         !e.data
             .files
@@ -945,6 +959,73 @@ async fn blocked_collection_file_is_not_rewritten_by_apply() {
             .contains_key(&FileKind::Playlists)
     );
     assert_eq!(e.store.load().unwrap().0.pending.len(), 1);
+}
+
+#[tokio::test]
+async fn reverting_to_the_pending_value_replaces_the_queued_edit() {
+    let (_t, mut e) = synced().await;
+    let theme = pkey(Collection::Settings, None, "baseTheme");
+    let value = |v: &str| json!({"_id": "baseTheme", "value": v});
+    e.server.remote(&[from_other_device(
+        theme.clone(),
+        Some(value("light")),
+        t1() + 1,
+    )]);
+    e.observe().await.unwrap();
+
+    // Offline, the user picks another theme, then goes back to the one received.
+    e.data.put(FileKind::Settings, value("system"));
+    e.server.down.store(true, Ordering::SeqCst);
+    e.clock = t2;
+    assert!(e.observe().await.is_err());
+    e.data.put(FileKind::Settings, value("light"));
+    e.server.down.store(false, Ordering::SeqCst);
+    e.clock = t3;
+    e.observe().await.unwrap();
+
+    let latest = e.server.latest(&theme).unwrap();
+    assert_eq!(
+        (latest.doc, latest.changed_at),
+        (Some(value("light")), t3())
+    );
+    let (state, _) = e.store.load().unwrap();
+    assert!(state.pending.is_empty() && state.outbox.is_empty());
+}
+
+#[tokio::test]
+async fn edit_made_during_observe_is_not_overwritten() {
+    let (_t, mut e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.clock = t2;
+    // FreeTube starts, records vid2 and quits while observe talks to the server.
+    *e.data.before_read.lock().unwrap() =
+        VecDeque::from([None, Some((FileKind::History, history("vid2", 300)))]);
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pulled, r.applied), (1, false));
+    assert_eq!(
+        history_doc(&e, "h-vid1"),
+        Some(history("vid1", 10)),
+        "nothing written"
+    );
+    assert_eq!(history_doc(&e, "h-vid2"), Some(history("vid2", 300)));
+    let (state, base) = e.store.load().unwrap();
+    assert!(state.pending.contains_key(&hkey("vid1")));
+    assert_eq!(base[&hkey("vid2")], history("vid2", 10));
+
+    e.clock = t3;
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (1, true));
+    let sent: Vec<_> = pushed_since(&e, SEEDED)
+        .into_iter()
+        .map(|c| (c.key, c.changed_at))
+        .collect();
+    assert_eq!(sent, [(hkey("vid2"), t3())]);
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    assert_eq!(history_doc(&e, "h-vid2"), Some(history("vid2", 300)));
 }
 
 type FsEngine<'a> = Engine<FsDataDir, &'a StoreServer>;

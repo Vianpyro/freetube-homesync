@@ -121,6 +121,8 @@ use uuid::Uuid;
 pub struct MemDataDir {
     pub files: Mutex<BTreeMap<FileKind, Datafile>>,
     pub corrupt: AtomicBool,
+    /// Popped per read: a doc FreeTube puts just before that read.
+    pub before_read: Mutex<VecDeque<Option<(FileKind, Value)>>>,
 }
 
 impl MemDataDir {
@@ -138,6 +140,10 @@ impl MemDataDir {
 
 impl DataDir for MemDataDir {
     fn read_all(&self) -> Result<BTreeMap<FileKind, Datafile>, DataDirError> {
+        let edit = self.before_read.lock().unwrap().pop_front().flatten();
+        if let Some((kind, doc)) = edit {
+            self.put(kind, doc);
+        }
         if self.corrupt.load(Ordering::SeqCst) {
             return Err(DataDirError::Corrupt {
                 file: "history.db",

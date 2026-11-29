@@ -27,13 +27,18 @@ impl FreeTubeProbe for SysinfoProbe {
     }
 }
 
-/// Case-insensitive, with or without a trailing `.exe` on the process name.
+/// Linux truncates process names to this many bytes.
+const COMM_LEN: usize = 15;
+
+/// Case-insensitive, with or without a trailing `.exe` on the process name; a name Linux
+/// truncated matches every longer name it starts.
 pub fn matches(process_name: &str, names: &[String]) -> bool {
     let name = process_name.to_ascii_lowercase();
     let bare = name.strip_suffix(".exe").unwrap_or(&name);
-    names
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&name) || n.eq_ignore_ascii_case(bare))
+    names.iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        n == name || n == bare || (name.len() == COMM_LEN && n.starts_with(&name))
+    })
 }
 
 #[cfg(test)]
@@ -65,5 +70,23 @@ mod tests {
         let exe = vec!["FreeTube.exe".to_owned()];
         assert!(matches("freetube.EXE", &exe));
         assert!(!matches("anything", &[]));
+        // Linux shows `io.freetubeapp.FreeTube` as its first 15 bytes.
+        assert!(matches("io.FreeTubeApp.", &names));
+        assert!(!matches("io.freetubeapp", &names));
+        assert!(!matches("io.freetubeapp.x", &names));
+    }
+
+    #[test]
+    fn sysinfo_sees_this_test_process() {
+        let exe = std::env::current_exe().unwrap();
+        let me = exe.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(SysinfoProbe { names: vec![me] }.running());
+        let nobody = uuid::Uuid::new_v4().to_string();
+        assert!(
+            !SysinfoProbe {
+                names: vec![nobody]
+            }
+            .running()
+        );
     }
 }

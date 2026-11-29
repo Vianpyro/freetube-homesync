@@ -86,32 +86,35 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         }
         let mut report = self.observe().await?;
         let (mut state, base) = self.store.load()?;
-        if !state.pending.is_empty() {
-            report.applied = self.write(probe, &mut state, base)?;
+        // A file holding a blocked collection is left alone: writing it would undo deletions
+        // awaiting confirmation.
+        let skipped = held_back(&state.blocked);
+        let before = state.pending.len();
+        let changes = applicable(&mut state.pending, &state.outbox, &base, &skipped);
+        if !changes.is_empty() || state.pending.len() < before {
+            report.applied = self.write(probe, &mut state, &base, &changes, &skipped)?;
         }
         Ok(report)
     }
 
-    /// Rebuilds the files from the base plus what is applicable in `pending`, against the
-    /// files as they are now; returns whether the write was committed. A file holding a
-    /// blocked collection is left alone, so writing never undoes deletions awaiting confirmation.
+    /// Rebuilds the files from the base plus `changes`, against the files as they are now;
+    /// returns whether the write was committed.
     fn write(
         &self,
         probe: &impl FreeTubeProbe,
         state: &mut State,
-        base: Entries,
+        base: &Entries,
+        changes: &[Change],
+        skipped: &[Collection],
     ) -> Result<bool, EngineError> {
-        let skipped = held_back(&state.blocked);
-        let changes = applicable(&mut state.pending, &state.outbox, &base, &skipped);
+        let read = self.data.read_all()?;
+        // FreeTube ran during `observe`: writing would overwrite its edit, the next cycle sends it.
+        if !same_outside(base, &extract_all(&read), skipped) {
+            return Ok(false);
+        }
         let mut entries = base.clone();
-        apply_pulled(&mut entries, &changes);
-        let files: BTreeMap<FileKind, Datafile> = self
-            .data
-            .read_all()?
-            .into_iter()
-            .filter(|(kind, _)| !kind.collections().iter().any(|c| skipped.contains(c)))
-            .map(|(kind, file)| (kind, rebuild(kind, &entries, &file)))
-            .collect();
+        apply_pulled(&mut entries, changes);
+        let files = rebuild_files(read, &entries, skipped);
         if probe.running() {
             return Ok(false);
         }
@@ -119,11 +122,13 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         if probe.running() {
             return Ok(false);
         }
-        for c in &changes {
+        for c in changes {
             state.pending.remove(&c.key);
         }
-        let base = next_base(&base, &extract_all(&files), &skipped);
-        self.store.save(state, &base)?;
+        // FreeTube starting from here on loads the files just written, so committing them as
+        // the base cannot see phantom deletions; its later edits show up in the next diff.
+        self.store
+            .save(state, &next_base(base, &extract_all(&files), skipped))?;
         Ok(true)
     }
 
@@ -215,7 +220,7 @@ fn detect_epoch(state: &mut State, info: &ServerInfo) {
 /// Steps 2–4: queues the edits since the base, stamped once with `now`, replacing what was
 /// queued for their keys; returns the collections whose deletions the guard holds back.
 fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<Collection> {
-    let d = absorb(&mut state.pending, diff(base, local));
+    let d = absorb(&mut state.pending, &state.outbox, diff(base, local));
     let (d, blocked) = guard(base, d, state);
     for c in changes_from_diff(d, state.device_id, now) {
         // Before the first sync only edits of known entries carry a time; `union` sends the rest.
@@ -230,11 +235,18 @@ fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<C
 
 /// A local value equal to its pending one is that remote change already written (an apply
 /// aborted after FreeTube loaded the files): not an edit, re-pushing it would restamp it.
-fn absorb(pending: &mut BTreeMap<EntryKey, Change>, mut d: Diff) -> Diff {
+/// A queued key is never absorbed: the user went back to that value, and the queued edit
+/// must be replaced, not sent.
+fn absorb(
+    pending: &mut BTreeMap<EntryKey, Change>,
+    outbox: &BTreeMap<EntryKey, Change>,
+    mut d: Diff,
+) -> Diff {
     d.retain(|(k, doc)| {
-        let written = pending
-            .get(k)
-            .is_some_and(|c| without_id(&c.doc) == without_id(doc));
+        let written = !outbox.contains_key(k)
+            && pending
+                .get(k)
+                .is_some_and(|c| without_id(&c.doc) == without_id(doc));
         if written {
             pending.remove(k);
         }
@@ -346,6 +358,24 @@ fn next_base(old: &Entries, local: &Entries, blocked: &[Collection]) -> Entries 
         }
     }
     base
+}
+
+/// Whether `a` and `b` hold the same entries outside the `skipped` collections.
+fn same_outside(a: &Entries, b: &Entries, skipped: &[Collection]) -> bool {
+    let kept = |(k, _): &(&EntryKey, &Value)| !skipped.contains(&k.collection);
+    a.iter().filter(kept).eq(b.iter().filter(kept))
+}
+
+/// Every file without a skipped collection, rebuilt from `entries` over its current content.
+fn rebuild_files(
+    read: BTreeMap<FileKind, Datafile>,
+    entries: &Entries,
+    skipped: &[Collection],
+) -> BTreeMap<FileKind, Datafile> {
+    read.into_iter()
+        .filter(|(kind, _)| !kind.collections().iter().any(|c| skipped.contains(c)))
+        .map(|(kind, file)| (kind, rebuild(kind, entries, &file)))
+        .collect()
 }
 
 /// Every collection sharing a file with a blocked one.
