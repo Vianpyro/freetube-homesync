@@ -1,13 +1,14 @@
 mod common;
 
-use std::{fs, sync::atomic::Ordering};
+use std::{cell::Cell, fs, sync::atomic::Ordering};
 
 use common::{MemDataDir, StoreServer};
 use ftsync_client::{
-    datadir::DataDirError,
-    engine::{Engine, EngineError},
+    datadir::{DataDir, DataDirError, FsDataDir},
+    engine::{Engine, EngineError, extract_all},
+    probe::FreeTubeProbe,
     server::SyncError,
-    state::Store,
+    state::{State, Store},
 };
 use ftsync_core::{
     api::MAX_PULL_LIMIT,
@@ -645,4 +646,301 @@ async fn repeated_cursor_ahead_is_an_error() {
     let (state, _) = e.store.load().unwrap();
     assert_eq!(state.outbox.len(), 1, "the edit is still queued");
     assert_eq!(state.epoch, Some(E1));
+}
+
+/// FreeTube starts at the `at`-th check (1-based) and keeps running.
+struct StartsAt {
+    at: usize,
+    checks: Cell<usize>,
+}
+
+impl FreeTubeProbe for StartsAt {
+    fn running(&self) -> bool {
+        self.checks.set(self.checks.get() + 1);
+        self.checks.get() >= self.at
+    }
+}
+
+fn starts_at(at: usize) -> StartsAt {
+    StartsAt {
+        at,
+        checks: Cell::new(0),
+    }
+}
+
+fn closed() -> StartsAt {
+    starts_at(usize::MAX)
+}
+
+fn history_doc(e: &TestEngine, id: &str) -> Option<Value> {
+    e.data.files.lock().unwrap()[&FileKind::History]
+        .docs
+        .get(id)
+        .cloned()
+}
+
+fn pkey(collection: Collection, parent: Option<&str>, id: &str) -> EntryKey {
+    EntryKey {
+        collection,
+        parent: parent.map(str::to_owned),
+        id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn pending_is_written_and_cleared() {
+    let (_t, mut e) = synced().await;
+    e.server.remote(&[
+        from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2()),
+        from_other_device(hkey("vid2"), None, t2()),
+        from_other_device(hkey("vid9"), Some(history("vid9", 5)), t2()),
+    ]);
+    e.clock = t2;
+    let probe = closed();
+    let r = e.apply(&probe).await.unwrap();
+    assert_eq!((r.pushed, r.pulled, r.applied), (0, 3, true));
+    assert_eq!(
+        probe.checks.get(),
+        3,
+        "before, just before and just after writing"
+    );
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    assert_eq!(history_doc(&e, "h-vid2"), None);
+    assert_eq!(history_doc(&e, "h-vid9"), Some(history("vid9", 5)));
+    let files = e.data.files.lock().unwrap().clone();
+    assert_eq!(files[&FileKind::Settings].docs["useProxy"]["value"], true);
+    let (state, base) = e.store.load().unwrap();
+    assert!(state.pending.is_empty());
+    assert_eq!(base, extract_all(&files));
+    assert_eq!(state.cursor, SEEDED as i64 + 3);
+
+    // Written files are no local edit, and nothing is left to write.
+    let probe = closed();
+    let r = e.apply(&probe).await.unwrap();
+    assert_eq!((r.pushed, r.pulled, r.applied), (0, 0, false));
+    assert_eq!(probe.checks.get(), 1);
+    assert_eq!(e.server.pushed().len(), SEEDED);
+}
+
+#[tokio::test]
+async fn freetube_started_during_write_keeps_pending() {
+    // Started just before the write (nothing written) or during it (written, not committed).
+    for (at, written) in [(2, false), (3, true)] {
+        let (_t, mut e) = synced().await;
+        let theirs = history("vid1", 999);
+        e.server
+            .remote(&[from_other_device(hkey("vid1"), Some(theirs.clone()), t2())]);
+        e.clock = t2;
+        let r = e.apply(&starts_at(at)).await.unwrap();
+        assert_eq!((r.pulled, r.applied), (1, false));
+        let (state, base) = e.store.load().unwrap();
+        assert_eq!(state.pending[&hkey("vid1")].doc, Some(theirs.clone()));
+        assert_eq!(base[&hkey("vid1")], history("vid1", 10));
+        let on_disk = history_doc(&e, "h-vid1").unwrap();
+        assert_eq!(on_disk == theirs, written, "FreeTube started at check {at}");
+    }
+}
+
+#[tokio::test]
+async fn refuses_while_running() {
+    let (_t, e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.data.put(FileKind::History, history("vid2", 300));
+    let state = state_bytes(&e);
+    let files = e.data.files.lock().unwrap().clone();
+    let probe = starts_at(1);
+    let err = e.apply(&probe).await.unwrap_err();
+    assert!(matches!(err, EngineError::FreeTubeRunning));
+    assert_eq!(probe.checks.get(), 1);
+    assert_eq!(state_bytes(&e), state);
+    assert_eq!(*e.data.files.lock().unwrap(), files);
+    assert_eq!(e.server.pulls.lock().unwrap().len(), 1, "no sync either");
+    assert_eq!(e.server.pushed().len(), SEEDED);
+}
+
+#[tokio::test]
+async fn protected_playlist_survives_a_tombstone() {
+    let (_t, e) = seeded();
+    let mut fav = playlist("pl-fav", "Favoris", &["vid1", "vid2"]);
+    fav["protected"] = json!(true);
+    e.data.put(FileKind::Playlists, fav);
+    e.observe().await.unwrap();
+    let gone = |key| from_other_device(key, None, t2());
+    e.server.remote(&[
+        gone(pkey(Collection::Playlists, None, "pl-fav")),
+        gone(pkey(
+            Collection::PlaylistItems,
+            Some("pl-fav"),
+            "pl-fav-vid1",
+        )),
+        gone(pkey(Collection::Playlists, None, "pl-music")),
+    ]);
+
+    let r = e.apply(&closed()).await.unwrap();
+    assert_eq!((r.pulled, r.applied), (3, true));
+    let docs = e.data.files.lock().unwrap()[&FileKind::Playlists]
+        .docs
+        .clone();
+    let videos: Vec<_> = docs["pl-fav"]["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["videoId"].clone())
+        .collect();
+    assert_eq!(videos, [json!("vid2")], "its items still follow the others");
+    assert!(!docs.contains_key("pl-music") && docs.contains_key("pl-later"));
+    let (state, _) = e.store.load().unwrap();
+    assert!(
+        state.pending.is_empty(),
+        "the tombstone is dropped, not retried"
+    );
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.pulled), (0, 0));
+}
+
+#[tokio::test]
+async fn pull_failure_midway_persists_nothing() {
+    let (_t, mut e) = synced().await;
+    let earlier = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2());
+    e.server.remote(std::slice::from_ref(&earlier));
+    e.observe().await.unwrap();
+    let (before, base_before) = e.store.load().unwrap();
+    let files = e.data.files.lock().unwrap().clone();
+
+    e.server.remote(&[
+        from_other_device(hkey("vid2"), None, t2()),
+        from_other_device(hkey("vid9"), Some(history("vid9", 5)), t2()),
+    ]);
+    e.server.info.lock().unwrap().max_pull_limit = 1;
+    *e.server.pages_left.lock().unwrap() = Some(1);
+    e.data.put(FileKind::History, history("vid3", 300));
+    e.clock = t2;
+    let err = e.apply(&closed()).await.unwrap_err();
+    assert!(matches!(err, EngineError::Sync(SyncError::Unreachable(_))));
+
+    // Only the detection checkpoint is on disk: the edit queued, the base at the files read.
+    let (after, base) = e.store.load().unwrap();
+    assert_eq!(
+        after,
+        State {
+            outbox: after.outbox.clone(),
+            ..before
+        }
+    );
+    let queued: Vec<_> = after
+        .outbox
+        .values()
+        .map(|c| (c.key.clone(), c.doc.clone(), c.changed_at, c.device_id))
+        .collect();
+    assert_eq!(
+        queued,
+        [(
+            hkey("vid3"),
+            Some(history("vid3", 300)),
+            t2(),
+            before.device_id
+        )]
+    );
+    let mut want = base_before;
+    want.insert(hkey("vid3"), history("vid3", 300));
+    assert_eq!(base, want);
+    assert_eq!(after.pending.values().collect::<Vec<_>>(), [&earlier]);
+    let mut edited = files;
+    edited
+        .get_mut(&FileKind::History)
+        .unwrap()
+        .docs
+        .insert("h-vid3".into(), history("vid3", 300));
+    assert_eq!(*e.data.files.lock().unwrap(), edited, "nothing written");
+}
+
+#[tokio::test]
+async fn aborted_apply_where_freetube_kept_new_files_does_not_repush() {
+    let (_t, mut e) = synced().await;
+    let theirs = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2());
+    e.server.remote(std::slice::from_ref(&theirs));
+    e.clock = t2;
+    assert!(!e.apply(&starts_at(3)).await.unwrap().applied);
+
+    // FreeTube loaded the new files and keeps them; the user also watches vid2.
+    e.data.put(FileKind::History, history("vid2", 300));
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.pushed, 1);
+    let sent: Vec<_> = pushed_since(&e, SEEDED)
+        .into_iter()
+        .map(|c| c.key)
+        .collect();
+    assert_eq!(sent, [hkey("vid2")]);
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap(), theirs);
+    let (state, base) = e.store.load().unwrap();
+    assert!(state.pending.is_empty());
+    assert_eq!(base[&hkey("vid1")], history("vid1", 999));
+}
+
+type FsEngine<'a> = Engine<FsDataDir, &'a StoreServer>;
+
+fn fs_device<'a>(t: &TempDir, name: &str, server: &'a StoreServer) -> FsEngine<'a> {
+    let root = t.path().join(name);
+    fs::create_dir_all(root.join("data")).unwrap();
+    Engine {
+        data: FsDataDir {
+            dir: root.join("data"),
+            backup_dir: root.join("backups"),
+        },
+        server,
+        store: Store {
+            dir: root.join("state"),
+        },
+        clock: t1,
+    }
+}
+
+#[tokio::test]
+async fn two_devices_converge_through_apply() {
+    let t = tempfile::tempdir().unwrap();
+    let server = StoreServer::new(E1);
+    let mut a = fs_device(&t, "a", &server);
+    let mut b = fs_device(&t, "b", &server);
+    let mem = MemDataDir::default();
+    seed(&mem);
+    a.data.write_all(&mem.read_all().unwrap()).unwrap();
+
+    assert!(
+        !a.apply(&closed()).await.unwrap().applied,
+        "nothing to receive"
+    );
+    let r = b.apply(&closed()).await.unwrap();
+    assert_eq!((r.pulled, r.applied), (SEEDED, true));
+
+    // B's user watches vid1, then closes FreeTube.
+    let mut files = b.data.read_all().unwrap();
+    let h = &mut files.get_mut(&FileKind::History).unwrap().docs;
+    assert_eq!(h["h-vid1"], history("vid1", 10));
+    h.insert("h-vid1".into(), history("vid1", 300));
+    b.data.write_all(&files).unwrap();
+    b.clock = t2;
+    let r = b.apply(&closed()).await.unwrap();
+    assert_eq!((r.pushed, r.applied), (1, false));
+    a.clock = t2;
+    let r = a.apply(&closed()).await.unwrap();
+    assert_eq!((r.pulled, r.applied), (1, true));
+
+    let entries = |e: &FsEngine| extract_all(&e.data.read_all().unwrap());
+    assert_eq!(entries(&a), entries(&b));
+    assert_eq!(entries(&a)[&hkey("vid1")], history("vid1", 300));
+    let local = |e: &FsEngine| {
+        e.data.read_all().unwrap()[&FileKind::Settings]
+            .docs
+            .contains_key("useProxy")
+    };
+    assert!(local(&a) && !local(&b), "device-local settings stay put");
+    for e in [&a, &b] {
+        let r = e.apply(&closed()).await.unwrap();
+        assert_eq!((r.pushed, r.pulled, r.applied), (0, 0, false));
+    }
 }

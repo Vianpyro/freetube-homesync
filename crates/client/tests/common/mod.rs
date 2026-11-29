@@ -181,6 +181,8 @@ pub struct StoreServer {
     pub pull_epoch: Mutex<Option<Uuid>>,
     /// Another device's changes, written just before the next pull.
     pub before_pull: Mutex<Vec<Change>>,
+    /// Pages served before every pull fails like the network; `None` = no limit.
+    pub pages_left: Mutex<Option<usize>>,
 }
 
 /// Far in the future, so the store never clamps a test's `changed_at`.
@@ -221,6 +223,7 @@ impl StoreServer {
             stuck: AtomicBool::default(),
             pull_epoch: Mutex::default(),
             before_pull: Mutex::default(),
+            pages_left: Mutex::default(),
         }
     }
 
@@ -280,9 +283,12 @@ impl SyncServer for StoreServer {
     async fn pull(&self, since: i64, limit: usize) -> Result<PullResponse, SyncError> {
         self.up()?;
         self.pulls.lock().unwrap().push((since, limit));
-        if self.pull_down.load(Ordering::SeqCst) {
+        let mut left = self.pages_left.lock().unwrap();
+        if self.pull_down.load(Ordering::SeqCst) || *left == Some(0) {
             return Err(SyncError::Unreachable("test server down".into()));
         }
+        *left = left.map(|n| n - 1);
+        drop(left);
         if self.cursor_ahead.load(Ordering::SeqCst) {
             return Err(SyncError::CursorAhead);
         }
@@ -311,5 +317,20 @@ impl SyncServer for StoreServer {
             more: page.more,
             epoch,
         })
+    }
+}
+
+/// Lets several engines (devices) share one server.
+impl SyncServer for &StoreServer {
+    async fn info(&self) -> Result<ServerInfo, SyncError> {
+        (**self).info().await
+    }
+
+    async fn push(&self, changes: &[Change]) -> Result<PushResponse, SyncError> {
+        (**self).push(changes).await
+    }
+
+    async fn pull(&self, since: i64, limit: usize) -> Result<PullResponse, SyncError> {
+        (**self).pull(since, limit).await
     }
 }

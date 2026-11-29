@@ -1,15 +1,20 @@
-//! The observe cycle: reads FreeTube's files, queues local edits in a persistent outbox,
-//! pushes it, pulls remote changes into `pending`. Never writes FreeTube's files.
+//! The sync cycle. `observe` reads FreeTube's files, queues local edits in a persistent
+//! outbox, pushes it and pulls remote changes into `pending`, never writing the files;
+//! `apply` writes `pending` into them while FreeTube is closed.
 use std::collections::BTreeMap;
 
 use ftsync_core::api::{MAX_PULL_LIMIT, PullResponse, PushResponse, ServerInfo};
-use ftsync_core::merge::{Change, changes_from_diff, diff, first_sync_changes, mass_deletions};
+use ftsync_core::merge::{
+    Change, apply_pulled, changes_from_diff, diff, first_sync_changes, mass_deletions,
+};
 use ftsync_core::model::{Collection, Entries, EntryKey, FileKind};
 use ftsync_core::nedb::Datafile;
+use ftsync_core::rebuild;
 use serde_json::Value;
 
 use crate::batch;
 use crate::datadir::{DataDir, DataDirError};
+use crate::probe::FreeTubeProbe;
 use crate::server::{SyncError, SyncServer};
 use crate::state::{State, StateError, Store};
 
@@ -28,6 +33,8 @@ pub enum EngineError {
     Sync(#[from] SyncError),
     #[error("the server restarted during the sync")]
     EpochChanged,
+    #[error("FreeTube is running")]
+    FreeTubeRunning,
 }
 
 pub struct Engine<D: DataDir, S: SyncServer> {
@@ -68,6 +75,51 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
             Err(EngineError::Sync(SyncError::CursorAhead)) => self.cycle(true).await,
             other => other,
         }
+    }
+
+    /// A full `observe`, then `pending` written into FreeTube's files. FreeTube seen running
+    /// just before or just after the write commits nothing: base and `pending` stay, the next
+    /// apply writes again, and `absorb` spares the next observe from re-pushing kept files.
+    pub async fn apply(&self, probe: &impl FreeTubeProbe) -> Result<Report, EngineError> {
+        if probe.running() {
+            return Err(EngineError::FreeTubeRunning);
+        }
+        let mut report = self.observe().await?;
+        let (mut state, base) = self.store.load()?;
+        if !state.pending.is_empty() {
+            report.applied = self.write(probe, &mut state, base)?;
+        }
+        Ok(report)
+    }
+
+    /// Rebuilds the files from `entries` (the base) plus what is applicable in `pending`,
+    /// against the files as they are now; returns whether the write was committed.
+    fn write(
+        &self,
+        probe: &impl FreeTubeProbe,
+        state: &mut State,
+        mut entries: Entries,
+    ) -> Result<bool, EngineError> {
+        let changes = applicable(&mut state.pending, &state.outbox, &entries);
+        apply_pulled(&mut entries, &changes);
+        let files: BTreeMap<FileKind, Datafile> = self
+            .data
+            .read_all()?
+            .iter()
+            .map(|(kind, file)| (*kind, rebuild(*kind, &entries, file)))
+            .collect();
+        if probe.running() {
+            return Ok(false);
+        }
+        self.data.write_all(&files)?;
+        if probe.running() {
+            return Ok(false);
+        }
+        for c in &changes {
+            state.pending.remove(&c.key);
+        }
+        self.store.save(state, &extract_all(&files))?;
+        Ok(true)
     }
 
     /// Detection is saved before any network call, so an edit keeps the id and time it was
@@ -158,7 +210,8 @@ fn detect_epoch(state: &mut State, info: &ServerInfo) {
 /// Steps 2–4: queues the edits since the base, stamped once with `now`, replacing what was
 /// queued for their keys; returns the collections whose deletions the guard holds back.
 fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<Collection> {
-    let (d, blocked) = guard(base, diff(base, local), state);
+    let d = absorb(&mut state.pending, diff(base, local));
+    let (d, blocked) = guard(base, d, state);
     for c in changes_from_diff(d, state.device_id, now) {
         // Before the first sync only edits of known entries carry a time; `union` sends the rest.
         if state.first_sync_done || base.contains_key(&c.key) || state.outbox.contains_key(&c.key) {
@@ -168,6 +221,19 @@ fn detect(state: &mut State, base: &Entries, local: &Entries, now: i64) -> Vec<C
     state.allow_deletions_once = false;
     state.blocked.clone_from(&blocked);
     blocked
+}
+
+/// A local value equal to its pending one is that remote change already written (an apply
+/// aborted after FreeTube loaded the files): not an edit, re-pushing it would restamp it.
+fn absorb(pending: &mut BTreeMap<EntryKey, Change>, mut d: Diff) -> Diff {
+    d.retain(|(k, doc)| {
+        let written = pending.get(k).is_some_and(|c| c.doc == *doc);
+        if written {
+            pending.remove(k);
+        }
+        !written
+    });
+    d
 }
 
 /// Drops the deletions of mass-deleted collections (unless confirmed once) and returns those
@@ -263,4 +329,62 @@ fn next_base(old: &Entries, local: &Entries, blocked: &[Collection]) -> Entries 
         }
     }
     base
+}
+
+/// Pending changes to write, in key order. A tombstone for a protected playlist is dropped:
+/// FreeTube's protected playlists are never deleted locally. A key with an unacknowledged
+/// local edit waits for the server's verdict.
+fn applicable(
+    pending: &mut BTreeMap<EntryKey, Change>,
+    outbox: &BTreeMap<EntryKey, Change>,
+    base: &Entries,
+) -> Vec<Change> {
+    pending.retain(|k, c| c.doc.is_some() || !protected(k, base));
+    pending
+        .values()
+        .filter(|c| !outbox.contains_key(&c.key))
+        .cloned()
+        .collect()
+}
+
+fn protected(key: &EntryKey, base: &Entries) -> bool {
+    key.collection == Collection::Playlists
+        && base.get(key).is_some_and(|doc| doc["protected"] == true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn change(id: &str, doc: Option<Value>) -> Change {
+        Change {
+            id: Uuid::new_v4(),
+            key: EntryKey {
+                collection: Collection::History,
+                parent: None,
+                id: id.into(),
+            },
+            doc,
+            changed_at: 7,
+            device_id: Uuid::new_v4(),
+        }
+    }
+
+    /// A successful `observe` empties the outbox, so `apply` cannot reach this today; the
+    /// rule keeps an unacknowledged local edit from ever being overwritten.
+    #[test]
+    fn outbox_key_is_not_overwritten_by_pending() {
+        let mine = change("a", Some(json!({"n": 1})));
+        let theirs = change("a", Some(json!({"n": 2})));
+        let other = change("b", None);
+        let mut pending = BTreeMap::from([
+            (theirs.key.clone(), theirs),
+            (other.key.clone(), other.clone()),
+        ]);
+        let outbox = BTreeMap::from([(mine.key.clone(), mine)]);
+        assert_eq!(applicable(&mut pending, &outbox, &Entries::new()), [other]);
+        assert_eq!(pending.len(), 2, "it stays pending");
+    }
 }

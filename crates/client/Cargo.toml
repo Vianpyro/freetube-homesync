@@ -12,6 +12,7 @@ uuid.workspace = true
 dirs.workspace = true
 url.workspace = true
 reqwest.workspace = true
+sysinfo.workspace = true
 ftsync-core = { path = "../core" }
 
 [dev-dependencies]
