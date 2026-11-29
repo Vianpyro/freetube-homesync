@@ -3,6 +3,7 @@
 use std::{error::Error, future::Future, path::Path, path::PathBuf, time::Duration};
 
 use clap::{Parser, Subcommand};
+use ftsync_core::model::Collection;
 use tokio::sync::watch;
 
 use crate::app::{
@@ -292,27 +293,26 @@ async fn run(config: &Config, paths: &Paths, host: &impl Host) -> Result<String,
 }
 
 fn confirm(store: &Store) -> Result<String, CliError> {
-    let blocked = confirm_deletions(store)?;
-    if blocked.is_empty() {
-        return Ok("Aucune suppression bloquée.".into());
-    }
-    let names: Vec<_> = blocked.into_iter().map(collection_name).collect();
-    Ok(format!(
-        "La prochaine synchro supprimera dans : {}.",
-        names.join(", ")
+    Ok(unblocked(
+        confirm_deletions(store)?,
+        "La prochaine synchro supprimera dans",
     ))
 }
 
 fn restore_blocked(store: &Store) -> Result<String, CliError> {
-    let blocked = restore(store)?;
+    Ok(unblocked(
+        restore(store)?,
+        "La prochaine synchro récupère du serveur",
+    ))
+}
+
+/// What `confirm-deletions` and `restore` say about the collections they unblocked.
+fn unblocked(blocked: Vec<Collection>, what: &str) -> String {
     if blocked.is_empty() {
-        return Ok("Aucune suppression bloquée.".into());
+        return "Aucune suppression bloquée.".into();
     }
     let names: Vec<_> = blocked.into_iter().map(collection_name).collect();
-    Ok(format!(
-        "La prochaine synchro récupère du serveur : {}.",
-        names.join(", ")
-    ))
+    format!("{what} : {}.", names.join(", "))
 }
 
 fn logout(config: &Config, host: &impl Host) -> Result<String, CliError> {
