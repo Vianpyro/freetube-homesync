@@ -28,7 +28,19 @@ fn fail(e: String) -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
+    if ftsync_server::health::requested(std::env::args().nth(1).as_deref()) {
+        healthcheck().await
+    } else {
+        start().await
+    }
+}
+
+async fn start() -> Result<(), String> {
     state(ServerConfig::from_env(|k| std::env::var(k).ok())?).await
+}
+
+async fn healthcheck() -> Result<(), String> {
+    ftsync_server::health::check(std::env::var("FTSYNC_BIND").ok().as_deref()).await
 }
 
 async fn state(cfg: ServerConfig) -> Result<(), String> {
