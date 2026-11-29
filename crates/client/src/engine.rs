@@ -57,6 +57,8 @@ pub struct Report {
     /// Whether FreeTube's files were written; `observe` never does.
     pub applied: bool,
     pub blocked: Vec<Collection>,
+    /// The status the server refused the push with (413, 507...); the outbox waits.
+    pub refused: Option<u16>,
 }
 
 type Diff = Vec<(EntryKey, Option<Value>)>;
@@ -228,10 +230,21 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         for c in invalid {
             hold(state, report, c);
         }
-        for b in batch::split(valid, info.max_changes_per_push, info.max_body_bytes) {
-            let resp = self.server.push(&b).await?;
-            settle(state, base, report, b, resp);
+        let mut batches =
+            batch::split(valid, info.max_changes_per_push, info.max_body_bytes).into_iter();
+        while let Some(b) = batches.next() {
+            match self.server.push(&b).await {
+                Ok(resp) => settle(state, base, report, b, resp),
+                // too large, over quota: no retry helps this cycle, but the pull still can
+                Err(SyncError::Rejected(code)) => {
+                    requeue(state, b.into_iter().chain(batches.flatten()));
+                    report.refused = Some(code);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
+        state.push_refused = report.refused;
         Ok(())
     }
 
@@ -366,6 +379,11 @@ fn union(state: &mut State, local: &Entries) {
     for c in first_sync_changes(local, state.device_id) {
         state.outbox.entry(c.key.clone()).or_insert(c);
     }
+}
+
+/// Back into the outbox, as detected.
+fn requeue(state: &mut State, changes: impl Iterator<Item = Change>) {
+    state.outbox.extend(changes.map(|c| (c.key.clone(), c)));
 }
 
 /// A newer held change replaces an older one for the same key.

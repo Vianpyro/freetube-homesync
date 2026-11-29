@@ -1333,3 +1333,42 @@ async fn an_idle_poll_does_not_rewrite_the_state() {
     assert!(e.observe().await.is_err());
     assert_ne!(state_mtime(&e), old);
 }
+
+#[tokio::test]
+async fn a_refused_push_keeps_the_outbox_and_still_pulls() {
+    let (_t, mut e) = synced().await;
+    *e.server.reject_push.lock().unwrap() = Some(413);
+    e.server.remote(&[from_other_device(
+        hkey("vid9"),
+        Some(history("vid9", 5)),
+        t2(),
+    )]);
+    e.data.put(FileKind::History, history("vid1", 300));
+    e.clock = t2;
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.pulled, r.refused), (0, 1, Some(413)));
+    let (state, _) = e.store.load().unwrap();
+    assert_eq!(state.push_refused, Some(413));
+    assert_eq!(state.outbox.keys().collect::<Vec<_>>(), [&hkey("vid1")]);
+    assert_eq!(state.cursor, SEEDED as i64 + 1);
+
+    *e.server.reject_push.lock().unwrap() = None;
+    e.clock = t3;
+    let r = e.observe().await.unwrap();
+    assert_eq!((r.pushed, r.refused), (1, None));
+    assert_eq!(e.server.latest(&hkey("vid1")).unwrap().changed_at, t2());
+    let (state, _) = e.store.load().unwrap();
+    assert!(state.push_refused.is_none() && state.outbox.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_push_requeues_the_later_batches_too() {
+    let (_t, e) = synced().await;
+    e.server.info.lock().unwrap().max_changes_per_push = 1;
+    *e.server.reject_push.lock().unwrap() = Some(507);
+    for v in ["vid1", "vid2", "vid3"] {
+        e.data.put(FileKind::History, history(v, 300));
+    }
+    assert_eq!(e.observe().await.unwrap().refused, Some(507));
+    assert_eq!(e.store.load().unwrap().0.outbox.len(), 3);
+}

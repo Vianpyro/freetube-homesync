@@ -183,6 +183,8 @@ pub struct StoreServer {
     pub cursor_ahead: AtomicBool,
     /// Key ids this server refuses, as one with stricter limits than the client's would.
     pub refuse: Mutex<Vec<String>>,
+    /// Every push fails with this status, like a body too large (413) or a full quota (507).
+    pub reject_push: Mutex<Option<u16>>,
     /// Pulls claim more pages without moving the cursor.
     pub stuck: AtomicBool,
     /// Epoch announced by pull pages instead of `info`'s, as after a restart mid-cycle.
@@ -228,6 +230,7 @@ impl StoreServer {
             pull_down: AtomicBool::default(),
             cursor_ahead: AtomicBool::default(),
             refuse: Mutex::default(),
+            reject_push: Mutex::default(),
             stuck: AtomicBool::default(),
             pull_epoch: Mutex::default(),
             before_pull: Mutex::default(),
@@ -273,6 +276,9 @@ impl SyncServer for StoreServer {
 
     async fn push(&self, changes: &[Change]) -> Result<PushResponse, SyncError> {
         self.up()?;
+        if let Some(code) = *self.reject_push.lock().unwrap() {
+            return Err(SyncError::Rejected(code));
+        }
         self.pushes.lock().unwrap().push(changes.to_vec());
         // The HTTP layer, not the store, sets invalid changes aside.
         let (rejected, valid): (Vec<_>, Vec<_>) =

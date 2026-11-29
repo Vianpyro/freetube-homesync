@@ -193,6 +193,9 @@ pub fn format_report(phase: Phase, report: &Report) -> String {
     } else if phase == Phase::Running && report.pulled > 0 {
         out.push_str(WRITE_ON_CLOSE);
     }
+    if let Some(code) = report.refused {
+        out.push_str(&refused_line(code));
+    }
     out
 }
 
@@ -221,6 +224,10 @@ pub fn format_tick(
 
 /// Shown when FreeTube opened between the probe and the write.
 pub const WRITE_ON_CLOSE: &str = " FreeTube est ouvert : écriture à sa fermeture.";
+
+fn refused_line(code: u16) -> String {
+    format!(" Envoi refusé par le serveur ({code}) : les changements restent en attente.")
+}
 
 const RESTORE: &str = "ftsync restore";
 
@@ -253,6 +260,11 @@ pub fn format_status(config: &Config, state: &State, last_sync: Option<i64>) -> 
         format!("Changements écartés : {}", state.held.len()),
     ];
     out.extend(state.held.iter().map(held_line));
+    out.extend(
+        state
+            .push_refused
+            .map(|c| refused_line(c).trim_start().to_owned()),
+    );
     if !state.blocked.is_empty() {
         out.push("Suppressions massives bloquées :".into());
         out.extend(
@@ -339,6 +351,16 @@ mod tests {
         assert!(text.contains("  - playlists"), "{text}");
         assert!(text.contains("`ftsync confirm-deletions`"), "{text}");
         assert!(text.contains("`ftsync restore`"), "{text}");
+        assert!(!text.contains("Envoi refusé"), "{text}");
+        st.push_refused = Some(413);
+        let text = format_status(&config, &st, None);
+        assert!(
+            text.contains(
+                "
+Envoi refusé par le serveur (413)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -463,6 +485,15 @@ mod tests {
             .ends_with("Écrits dans FreeTube.")
         );
         assert!(format_report(Phase::Running, &r).contains("à sa fermeture"));
+        let refused = Report {
+            refused: Some(507),
+            ..r.clone()
+        };
+        assert!(
+            format_report(Phase::Closed, &refused).ends_with(
+                " Envoi refusé par le serveur (507) : les changements restent en attente."
+            )
+        );
         let quiet = Report::default();
         assert!(!format_report(Phase::Running, &quiet).contains("fermeture"));
         assert!(!has_news(&quiet));

@@ -30,6 +30,9 @@ pub struct State {
     pub held: Vec<Change>,
     /// Collections flagged by the mass-deletion guard.
     pub blocked: Vec<Collection>,
+    /// The status the server refused the last push with; `None` once a push goes through.
+    #[serde(default)]
+    pub push_refused: Option<u16>,
     /// Blocked collections whose deletions `confirm-deletions` lets through, once.
     #[serde(default)]
     pub allow_deletions: Vec<Collection>,
@@ -51,6 +54,7 @@ impl State {
             held: Vec::new(),
             blocked: Vec::new(),
             allow_deletions: Vec::new(),
+            push_refused: None,
             last_sync_ms: None,
         }
     }
