@@ -16,7 +16,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ftsync_client::{
-    auth::{AuthError, OidcTokens, SecretStore},
+    auth::{AuthError, OidcTokens, SecretStore, Slot, logout},
     server::{SyncError, TokenSource},
 };
 use ftsync_core::ServerInfo;
@@ -28,39 +28,52 @@ use url::Url;
 const CLIENT_ID: &str = "ftsync";
 const SUCCESS_PAGE: &str = "Connecté, vous pouvez fermer cet onglet.";
 
-/// In-memory secret store; `broken` makes reads fail like a locked keychain.
+/// In-memory secret store (shared by clones, like the keychain between processes); `broken`
+/// makes reads fail like a locked keychain.
 #[derive(Clone, Default)]
 struct Mem {
-    secret: Arc<Mutex<Option<String>>>,
+    slots: Arc<Mutex<HashMap<Slot, String>>>,
     broken: Arc<AtomicBool>,
 }
 
 impl Mem {
-    fn with(v: &str) -> Self {
+    fn with(refresh: &str) -> Self {
         let m = Self::default();
-        *m.secret.lock().unwrap() = Some(v.into());
+        m.slots
+            .lock()
+            .unwrap()
+            .insert(Slot::Refresh, refresh.into());
         m
     }
+    /// The stored refresh token.
     fn value(&self) -> Option<String> {
-        self.secret.lock().unwrap().clone()
+        self.slot(Slot::Refresh)
+    }
+    fn slot(&self, slot: Slot) -> Option<String> {
+        self.slots.lock().unwrap().get(&slot).cloned()
     }
 }
 
 impl SecretStore for Mem {
-    fn get(&self) -> Result<Option<String>, AuthError> {
+    fn get(&self, slot: Slot) -> Result<Option<String>, AuthError> {
         if self.broken.load(Ordering::SeqCst) {
             return Err(AuthError::Store("locked".into()));
         }
-        Ok(self.value())
+        Ok(self.slot(slot))
     }
-    fn set(&self, v: &str) -> Result<(), AuthError> {
-        *self.secret.lock().unwrap() = Some(v.into());
+    fn set(&self, slot: Slot, v: &str) -> Result<(), AuthError> {
+        self.slots.lock().unwrap().insert(slot, v.into());
         Ok(())
     }
-    fn clear(&self) -> Result<(), AuthError> {
-        *self.secret.lock().unwrap() = None;
+    fn clear(&self, slot: Slot) -> Result<(), AuthError> {
+        self.slots.lock().unwrap().remove(&slot);
         Ok(())
     }
+}
+
+fn unix_now() -> i64 {
+    let since = std::time::UNIX_EPOCH.elapsed().unwrap();
+    i64::try_from(since.as_secs()).unwrap()
 }
 
 /// What the mini-IdP does differently from a well-behaved provider.
@@ -80,6 +93,9 @@ struct Knobs {
     discovery_redirect: Option<String>,
     /// The token endpoint answers 307 (method and body kept) to this URL.
     token_redirect: Option<String>,
+    /// Refresh tokens are JWTs whose `nbf` is this many seconds after issuance; like Rauthy,
+    /// using one before `nbf` revokes it (401).
+    nbf_in: Option<i64>,
 }
 
 #[derive(Default)]
@@ -157,6 +173,30 @@ async fn authorize(
     Redirect::to(to.as_str())
 }
 
+fn b64_json(v: &serde_json::Value) -> String {
+    URL_SAFE_NO_PAD.encode(v.to_string())
+}
+
+fn refresh_token_for(n: usize, nbf_in: Option<i64>) -> String {
+    match nbf_in {
+        None => format!("rt-{n}"),
+        Some(d) => format!(
+            "{}.{}.rt-{n}",
+            b64_json(&json!({"alg": "EdDSA"})),
+            b64_json(&json!({"nbf": unix_now() + d, "jti": n}))
+        ),
+    }
+}
+
+fn used_too_early(token: &str) -> bool {
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    claims["nbf"].as_i64().unwrap() > unix_now()
+}
+
 fn invalid_grant() -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -190,6 +230,14 @@ async fn token(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String
     drop(k);
     let ok = match f["grant_type"].as_str() {
         "authorization_code" => code_ok(&idp, &f),
+        "refresh_token" if used_too_early(&f["refresh_token"]) => {
+            *idp.refresh.lock().unwrap() = "revoked".into();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_grant"})),
+            )
+                .into_response();
+        }
         "refresh_token" => {
             f["refresh_token"] == *idp.refresh.lock().unwrap() && f["client_id"] == CLIENT_ID
         }
@@ -203,11 +251,12 @@ async fn token(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String
         *issued += 1;
         *issued
     };
-    *idp.refresh.lock().unwrap() = format!("rt-{n}");
     let k = idp.knobs.lock().unwrap();
+    let refresh = refresh_token_for(n, k.nbf_in);
+    *idp.refresh.lock().unwrap() = refresh.clone();
     let mut body = json!({"access_token": format!("at-{n}"), "token_type": "Bearer"});
     if !k.no_refresh {
-        body["refresh_token"] = json!(format!("rt-{n}"));
+        body["refresh_token"] = json!(refresh);
     }
     if let Some(e) = k.expires_in {
         body["expires_in"] = json!(e);
@@ -479,6 +528,8 @@ async fn resumed(idp: &Idp, info: &ServerInfo) -> (OidcTokens<Mem>, Mem) {
 #[tokio::test]
 async fn refresh_rotates_stored_token() {
     let (idp, info) = idp().await;
+    // stale at once, so every forced refresh really goes to the IdP
+    idp.knob(|k| k.expires_in = Some(0));
     let (tokens, store) = resumed(&idp, &info).await;
     assert_eq!(tokens.refresh().await.unwrap(), "at-1");
     assert_eq!(store.value().as_deref(), Some("rt-1"));
@@ -698,9 +749,124 @@ async fn unreachable_token_endpoint_maps_to_unreachable() {
 async fn token_after_store_cleared_is_unauthorized() {
     let (idp, info) = idp().await;
     let (tokens, store) = resumed(&idp, &info).await;
-    store.clear().unwrap();
+    store.clear(Slot::Refresh).unwrap();
     assert!(matches!(tokens.token().await, Err(SyncError::Unauthorized)));
     assert!(idp.grants().is_empty());
+}
+
+#[tokio::test]
+async fn sync_after_login_uses_persisted_access_token() {
+    let (idp, info) = idp().await;
+    let store = Mem::default();
+    OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
+        .await
+        .unwrap();
+    // a new process: nothing in memory, only the keychain
+    let tokens = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    assert_eq!(tokens.token().await.unwrap(), "at-1");
+    assert_eq!(idp.grants(), vec!["authorization_code"]);
+    let saved: serde_json::Value =
+        serde_json::from_str(&store.slot(Slot::Access).unwrap()).unwrap();
+    assert_eq!(saved["token"], "at-1");
+    let exp = saved["exp"].as_i64().unwrap();
+    assert!(
+        (unix_now() + 295..=unix_now() + 300).contains(&exp),
+        "{exp}"
+    );
+}
+
+#[tokio::test]
+async fn refresh_persists_the_new_access_token() {
+    let (idp, info) = idp().await;
+    let (tokens, store) = resumed(&idp, &info).await;
+    assert_eq!(tokens.token().await.unwrap(), "at-1");
+    let again = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    assert_eq!(again.token().await.unwrap(), "at-1");
+    assert_eq!(idp.grants(), vec!["refresh_token"]);
+}
+
+#[tokio::test]
+async fn expired_or_corrupt_persisted_access_token_is_refreshed() {
+    let (idp, info) = idp().await;
+    for saved in [
+        json!({"token": "old", "exp": unix_now() + 29}).to_string(),
+        "not json".to_owned(),
+    ] {
+        let store = Mem::with(&idp.valid_refresh());
+        store.set(Slot::Access, &saved).unwrap();
+        let tokens = OidcTokens::resume(&info, store).await.unwrap();
+        assert_ne!(tokens.token().await.unwrap(), "old");
+    }
+    assert_eq!(idp.grants().len(), 2);
+}
+
+#[tokio::test]
+async fn refresh_waits_for_nbf() {
+    let (idp, info) = idp().await;
+    idp.knob(|k| {
+        k.nbf_in = Some(3600);
+        k.expires_in = Some(0);
+    });
+    let store = Mem::default();
+    OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
+        .await
+        .unwrap();
+    let tokens = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    for early in [tokens.token().await, tokens.refresh().await] {
+        assert!(
+            matches!(&early, Err(SyncError::Unreachable(m)) if m == "refresh token not yet valid"),
+            "{early:?}"
+        );
+    }
+    assert_eq!(idp.grants(), vec!["authorization_code"], "IdP never called");
+    assert_eq!(store.value(), Some(idp.valid_refresh()), "not revoked");
+}
+
+#[tokio::test]
+async fn refresh_after_nbf_works() {
+    let (idp, info) = idp().await;
+    idp.knob(|k| {
+        k.nbf_in = Some(-10);
+        k.expires_in = Some(0);
+    });
+    let store = Mem::default();
+    OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
+        .await
+        .unwrap();
+    let tokens = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    assert_eq!(tokens.token().await.unwrap(), "at-2");
+    assert_eq!(idp.grants(), vec!["authorization_code", "refresh_token"]);
+    assert_eq!(store.value(), Some(idp.valid_refresh()));
+}
+
+#[tokio::test]
+async fn forced_refresh_with_valid_access_token_does_not_burn_refresh_token() {
+    let (idp, info) = idp().await;
+    let store = Mem::default();
+    let tokens = OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
+        .await
+        .unwrap();
+    // the sync server said 401 although at-1 has 300 s left: not the refresh token's problem
+    assert!(matches!(
+        tokens.refresh().await,
+        Err(SyncError::Unauthorized)
+    ));
+    let again = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    assert!(matches!(
+        again.refresh().await,
+        Err(SyncError::Unauthorized)
+    ));
+    assert_eq!(idp.grants(), vec!["authorization_code"]);
+    assert_eq!(store.value().as_deref(), Some("rt-1"));
+}
+
+#[tokio::test]
+async fn logout_clears_both() {
+    let store = Mem::with("rt-0");
+    store.set(Slot::Access, "{}").unwrap();
+    logout(&store).unwrap();
+    assert_eq!((store.value(), store.slot(Slot::Access)), (None, None));
+    logout(&store).unwrap();
 }
 
 #[tokio::test]

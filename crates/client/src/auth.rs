@@ -3,7 +3,12 @@
 //! Secrets never leave this module except as the bearer `token()` returns: `AuthError` carries
 //! no token, code or provider error text, nothing here derives `Debug` over a token, and the
 //! callback page is a fixed text.
-use std::{collections::HashMap, future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::IntoFuture,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use axum::{
     Router,
@@ -15,12 +20,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ftsync_core::ServerInfo;
 use rand::{RngCore, rngs::OsRng};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, mpsc, oneshot},
-    time::Instant,
 };
 use url::Url;
 
@@ -29,10 +33,12 @@ use crate::server::{SyncError, TokenSource, http_client};
 const KEYRING_SERVICE: &str = "freetube-homesync";
 const SCOPE: &str = "openid offline_access";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// An access token with less than this left is refreshed before use.
-const MARGIN: Duration = Duration::from_secs(30);
+/// An access token with fewer seconds than this left is refreshed before use.
+const MARGIN_SECS: u64 = 30;
+/// A refresh token is used only this long after its `nbf`, in case our clock runs ahead.
+const NBF_SKEW_SECS: f64 = 5.0;
 const DEFAULT_LIFETIME: u64 = 300;
-/// Caps a provider's `expires_in` so the expiry instant cannot overflow.
+/// Caps a provider's `expires_in` so the expiry cannot overflow.
 const MAX_LIFETIME: u64 = 24 * 60 * 60;
 const SUCCESS_PAGE: &str = "Connecté, vous pouvez fermer cet onglet.";
 const FAILURE_PAGE: &str = "Connexion refusée, retournez à l'application.";
@@ -92,22 +98,42 @@ impl From<AuthError> for SyncError {
     }
 }
 
-/// Where the refresh token lives between runs.
+/// The two secrets a login keeps between runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Refresh,
+    /// The access token and its expiry as JSON, so a new process does not refresh early.
+    Access,
+}
+
+/// Where the tokens live between runs.
 pub trait SecretStore: Send + Sync {
     /// `Ok(None)` only when nothing is stored.
     ///
     /// # Errors
     /// `Store` when the backing store cannot be read (e.g. a locked keychain).
-    fn get(&self) -> Result<Option<String>, AuthError>;
+    fn get(&self, slot: Slot) -> Result<Option<String>, AuthError>;
     /// # Errors
     /// `Store` when the backing store refuses the write.
-    fn set(&self, v: &str) -> Result<(), AuthError>;
+    fn set(&self, slot: Slot, v: &str) -> Result<(), AuthError>;
+    /// Clearing an empty slot succeeds.
+    ///
     /// # Errors
     /// `Store` when the backing store refuses the delete.
-    fn clear(&self) -> Result<(), AuthError>;
+    fn clear(&self, slot: Slot) -> Result<(), AuthError>;
 }
 
-/// The OS keychain (Keychain, Credential Manager, Secret Service), service `freetube-homesync`.
+/// Forgets the login: both the refresh and the access token.
+///
+/// # Errors
+/// `Store` when either cannot be deleted; the refresh token goes first.
+pub fn logout(store: &impl SecretStore) -> Result<(), AuthError> {
+    store.clear(Slot::Refresh)?;
+    store.clear(Slot::Access)
+}
+
+/// The OS keychain (Keychain, Credential Manager, Secret Service), service `freetube-homesync`;
+/// the refresh token is under `account`, the access token under `<account>#access`.
 ///
 /// Thin pass-through to `keyring`, deliberately not exercised by the tests (they need a real
 /// keychain or session bus); the tests use an in-memory `SecretStore`.
@@ -116,8 +142,16 @@ pub struct KeyringStore {
 }
 
 impl KeyringStore {
-    fn entry(&self) -> Result<keyring::Entry, AuthError> {
-        keyring::Entry::new(KEYRING_SERVICE, &self.account).map_err(store_error)
+    fn entry(&self, slot: Slot) -> Result<keyring::Entry, AuthError> {
+        keyring::Entry::new(KEYRING_SERVICE, &slot_account(&self.account, slot))
+            .map_err(store_error)
+    }
+}
+
+fn slot_account(account: &str, slot: Slot) -> String {
+    match slot {
+        Slot::Refresh => account.to_owned(),
+        Slot::Access => format!("{account}#access"),
     }
 }
 
@@ -126,14 +160,14 @@ fn store_error(e: keyring::Error) -> AuthError {
 }
 
 impl SecretStore for KeyringStore {
-    fn get(&self) -> Result<Option<String>, AuthError> {
-        absent_ok(self.entry()?.get_password())
+    fn get(&self, slot: Slot) -> Result<Option<String>, AuthError> {
+        absent_ok(self.entry(slot)?.get_password())
     }
-    fn set(&self, v: &str) -> Result<(), AuthError> {
-        self.entry()?.set_password(v).map_err(store_error)
+    fn set(&self, slot: Slot, v: &str) -> Result<(), AuthError> {
+        self.entry(slot)?.set_password(v).map_err(store_error)
     }
-    fn clear(&self) -> Result<(), AuthError> {
-        absent_ok(self.entry()?.delete_credential()).map(drop)
+    fn clear(&self, slot: Slot) -> Result<(), AuthError> {
+        absent_ok(self.entry(slot)?.delete_credential()).map(drop)
     }
 }
 
@@ -297,11 +331,13 @@ struct OAuthError {
     error: String,
 }
 
-/// The `error` code if it looks like one (`[a-z_]{1,40}`), so a hostile body cannot inject
-/// text into the log.
+/// The `error` code if it looks like one (`[A-Za-z_ ]{1,40}`: Rauthy uses capitalized words),
+/// so a hostile body cannot inject text into the log.
 fn loggable(code: &str) -> &str {
-    let plain =
-        (1..=40).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let plain = (1..=40).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b' ');
     if plain { code } else { "unknown" }
 }
 
@@ -325,11 +361,51 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
+/// The access token, in memory and as JSON in `Slot::Access`. Never `Debug`.
+#[derive(Serialize, Deserialize)]
 struct Access {
     token: String,
-    /// Once this instant has passed, fewer than `MARGIN` remain (already past when the
-    /// lifetime itself is under `MARGIN`).
-    refresh_at: Instant,
+    /// Expiry in Unix seconds: wall clock, since it is read by later processes.
+    exp: u64,
+}
+
+fn unix_now() -> u64 {
+    UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
+}
+
+/// At least `MARGIN_SECS` left at `now`.
+fn fresh(exp: u64, now: u64) -> bool {
+    exp.saturating_sub(now) >= MARGIN_SECS
+}
+
+/// The cached token while it is fresh.
+fn usable(cached: Option<&Access>) -> Option<String> {
+    cached
+        .filter(|a| fresh(a.exp, unix_now()))
+        .map(|a| a.token.clone())
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    nbf: Option<f64>,
+}
+
+/// The `nbf` of a JWT refresh token (payload only, no signature check: it is a hint about when
+/// the provider will accept it). Opaque tokens have none.
+fn nbf(token: &str) -> Option<f64> {
+    let parts: Vec<&str> = token.split('.').collect();
+    let [_, payload, _] = parts.as_slice() else {
+        return None;
+    };
+    let json = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Claims>(&json).ok()?.nbf
+}
+
+/// Using a refresh token before its `nbf` makes providers like Rauthy revoke the whole session,
+/// so wait until `nbf` plus some skew has passed.
+#[allow(clippy::cast_precision_loss)] // Unix seconds fit an f64 exactly for millions of years
+fn too_early(token: &str, now: u64) -> bool {
+    nbf(token).is_some_and(|nbf| (now as f64) < nbf + NBF_SKEW_SECS)
 }
 
 /// Bearer tokens for the sync server, refreshed from the refresh token in `S`.
@@ -390,15 +466,21 @@ impl<S: SecretStore> OidcTokens<S> {
         Ok(tokens)
     }
 
-    /// Picks up a previous login from the stored refresh token; the first `token()` refreshes.
+    /// Picks up a previous login from the keychain: the saved access token while it lasts, then
+    /// the refresh token.
     ///
     /// # Errors
-    /// `NotLoggedIn` when nothing is stored, else discovery errors.
+    /// `NotLoggedIn` when no refresh token is stored, `Store`, else discovery errors.
     pub async fn resume(info: &ServerInfo, store: S) -> Result<Self, AuthError> {
-        if store.get()?.is_none() {
+        if store.get(Slot::Refresh)?.is_none() {
             return Err(AuthError::NotLoggedIn);
         }
-        Ok(Self::connect(info, store).await?.0)
+        // a corrupt saved access token only costs a refresh
+        let saved = store.get(Slot::Access)?;
+        let access = saved.and_then(|json| serde_json::from_str(&json).ok());
+        let tokens = Self::connect(info, store).await?.0;
+        *tokens.cached.lock().await = access;
+        Ok(tokens)
     }
 
     async fn connect(info: &ServerInfo, store: S) -> Result<(Self, Url), AuthError> {
@@ -429,27 +511,32 @@ impl<S: SecretStore> OidcTokens<S> {
         resp.json().await.map_err(|_| AuthError::Protocol)
     }
 
-    /// Stores a rotated refresh token and turns the response into the cached access token.
+    /// Stores a rotated refresh token and the new access token, and returns the latter.
     fn keep(&self, resp: TokenResponse) -> Result<Access, AuthError> {
         if let Some(rotated) = &resp.refresh_token {
-            self.store.set(rotated)?;
+            self.store.set(Slot::Refresh, rotated)?;
         }
         let lifetime = resp
             .expires_in
             .unwrap_or(DEFAULT_LIFETIME)
             .min(MAX_LIFETIME);
-        let now = Instant::now();
-        Ok(Access {
+        let access = Access {
             token: resp.access_token,
-            // `None` only within MARGIN of the clock's origin; due now is the safe side
-            refresh_at: (now + Duration::from_secs(lifetime))
-                .checked_sub(MARGIN)
-                .unwrap_or(now),
-        })
+            exp: unix_now() + lifetime,
+        };
+        let json = serde_json::to_string(&access).map_err(|_| AuthError::Protocol)?;
+        self.store.set(Slot::Access, &json)?;
+        Ok(access)
     }
 
     async fn renew(&self, cached: &mut Option<Access>) -> Result<String, SyncError> {
-        let refresh = self.store.get()?.ok_or(AuthError::NotLoggedIn)?;
+        let refresh = self
+            .store
+            .get(Slot::Refresh)?
+            .ok_or(AuthError::NotLoggedIn)?;
+        if too_early(&refresh, unix_now()) {
+            return Err(SyncError::Unreachable("refresh token not yet valid".into()));
+        }
         let resp = self
             .exchange(&[
                 ("grant_type", "refresh_token"),
@@ -467,16 +554,19 @@ impl<S: SecretStore> OidcTokens<S> {
 impl<S: SecretStore> TokenSource for OidcTokens<S> {
     async fn token(&self) -> Result<String, SyncError> {
         let mut cached = self.cached.lock().await;
-        if let Some(access) = cached.as_ref()
-            && access.refresh_at.elapsed().is_zero()
-        {
-            return Ok(access.token.clone());
+        if let Some(token) = usable(cached.as_ref()) {
+            return Ok(token);
         }
         self.renew(&mut cached).await
     }
 
+    /// After a 401: a still-fresh access token was refused on its own merits, and refreshing
+    /// would only spend the refresh token, so that is `Unauthorized` at once.
     async fn refresh(&self) -> Result<String, SyncError> {
         let mut cached = self.cached.lock().await;
+        if usable(cached.as_ref()).is_some() {
+            return Err(SyncError::Unauthorized);
+        }
         self.renew(&mut cached).await
     }
 }
@@ -486,17 +576,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn freshness_needs_30_seconds() {
+        assert!(fresh(130, 100));
+        assert!(fresh(1_000, 100));
+        assert!(!fresh(129, 100));
+        assert!(!fresh(50, 100));
+    }
+
+    fn jwt(payload: &str) -> String {
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload))
+    }
+
+    #[test]
+    fn refresh_token_waits_for_nbf_plus_skew() {
+        let t = jwt(r#"{"nbf":100}"#);
+        assert!(too_early(&t, 104));
+        assert!(!too_early(&t, 105));
+        assert!(!too_early(&t, 1_000));
+        assert!(too_early(&jwt(r#"{"nbf":100.5}"#), 105));
+    }
+
+    #[test]
+    fn tokens_without_a_readable_nbf_are_never_early() {
+        for t in [
+            "opaque-token".to_owned(),
+            jwt(r#"{"sub":"x"}"#),
+            jwt(r#"{"nbf":"soon"}"#),
+            jwt("not json"),
+            "a.!!!.c".to_owned(),
+            format!("{}.extra", jwt(r#"{"nbf":100}"#)),
+            "a.b".to_owned(),
+        ] {
+            assert!(!too_early(&t, 0), "{t}");
+        }
+    }
+
+    #[test]
+    fn access_token_has_its_own_keychain_account() {
+        assert_eq!(slot_account("https://s", Slot::Refresh), "https://s");
+        assert_eq!(slot_account("https://s", Slot::Access), "https://s#access");
+    }
+
+    #[test]
     fn only_a_plain_oauth_error_code_is_logged() {
-        for ok in ["invalid_grant", "invalid_client", "a", &"x".repeat(40)] {
+        for ok in [
+            "invalid_grant",
+            "Invalid_grant",
+            "Invalid Grant",
+            "a",
+            &"x".repeat(40),
+        ] {
             assert_eq!(loggable(ok), ok);
         }
         for bad in [
             "",
             &"x".repeat(41),
             "<script>",
-            "Invalid_grant",
-            "invalid grant",
             "invalid-grant",
+            "grant1",
             "grant\n",
         ] {
             assert_eq!(loggable(bad), "unknown", "{bad:?}");

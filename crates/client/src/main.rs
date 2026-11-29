@@ -13,7 +13,7 @@ use ftsync_client::{
         format_blocked, format_status, format_tick, login_failure, normalize_url, now_ms,
         resolve_data_dir, save_server_url, tick_line,
     },
-    auth::{AuthError, KeyringStore, OidcTokens, SecretStore},
+    auth::{self, AuthError, KeyringStore, OidcTokens},
     config::{Config, client_dir, current_os, freetube_data_dir_candidates},
     datadir::FsDataDir,
     engine::Engine,
@@ -297,10 +297,9 @@ fn confirm(store: &Store) -> Res<()> {
 }
 
 fn logout(config: &Config) -> Res<()> {
-    KeyringStore {
+    auth::logout(&KeyringStore {
         account: normalize_url(server_url(config)?).to_owned(),
-    }
-    .clear()?;
+    })?;
     println!("Déconnecté. L'état local est conservé.");
     Ok(())
 }
