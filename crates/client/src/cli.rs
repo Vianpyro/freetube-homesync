@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::app::{
     Anonymous, NoDataDir, check_url, collection_name, confirm_deletions, format_status,
-    format_tick, login_failure, normalize_url, now_ms, save_server_url,
+    format_tick, login_failure, now_ms, save_server_url,
 };
 use crate::auth::{self, OidcTokens, SecretStore};
 use crate::config::{Config, ConfigError, client_dir};
@@ -195,12 +195,10 @@ async fn open_session<H: Host>(
     paths: &Paths,
     host: &H,
 ) -> Result<HostSession<H>, TickError> {
-    let url = normalize_url(
-        config
-            .server_url
-            .as_deref()
-            .ok_or(TickError::Setup(NO_SERVER.into()))?,
-    );
+    let url = config
+        .server_url
+        .as_deref()
+        .ok_or(TickError::Setup(NO_SERVER.into()))?;
     let data = host
         .data_dir(config)
         .map_err(|e| TickError::Setup(e.to_string()))?;
@@ -292,7 +290,7 @@ fn confirm(store: &Store) -> Result<String, CliError> {
 
 fn logout(config: &Config, host: &impl Host) -> Result<String, CliError> {
     let url = config.server_url.as_deref().ok_or(NO_SERVER)?;
-    auth::logout(&host.secret_store(normalize_url(url)))?;
+    auth::logout(&host.secret_store(url))?;
     Ok("Déconnecté. L'état local est conservé.".into())
 }
 

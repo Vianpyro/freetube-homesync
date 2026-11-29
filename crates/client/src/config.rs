@@ -48,8 +48,12 @@ impl Default for Config {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        let mut config: Self =
+            toml::from_str(text).map_err(|e| ConfigError::Invalid(e.to_string()))?;
         check_config(&config)?;
+        if let Some(url) = &mut config.server_url {
+            url.truncate(without_trailing_slash(url).len());
+        }
         Ok(config)
     }
 
@@ -91,23 +95,30 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
 }
 
 fn check_server_url(url: &str) -> Result<(), ConfigError> {
-    let bad = || {
-        invalid(format!(
+    let no_credentials = |u: &url::Url| u.username().is_empty() && u.password().is_none();
+    match https_or_loopback(url) {
+        Some(parsed) if no_credentials(&parsed) => Ok(()),
+        _ => Err(invalid(format!(
             "server_url = \"{url}\" must be https://host (http:// is only allowed for 127.0.0.1 and localhost, and no credentials)"
-        ))
-    };
-    let parsed = url::Url::parse(url).map_err(|_| bad())?;
-    let no_credentials = parsed.username().is_empty() && parsed.password().is_none();
-    let host_ok = match parsed.scheme() {
-        "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
-        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+        ))),
+    }
+}
+
+/// `raw` as a URL if it is https with a host, or http on the loopback host (local tests).
+pub fn https_or_loopback(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    let ok = match url.scheme() {
+        "https" => url.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
         _ => false,
     };
-    if no_credentials && host_ok {
-        Ok(())
-    } else {
-        Err(bad())
-    }
+    ok.then_some(url)
+}
+
+/// A server or issuer URL in the one form kept in the config, used as the keychain account
+/// and compared: without trailing slashes.
+pub fn without_trailing_slash(url: &str) -> &str {
+    url.trim_end_matches('/')
 }
 
 pub fn default_process_names() -> Vec<String> {
@@ -169,6 +180,19 @@ mod tests {
         assert_eq!(c.data_dir, Some(PathBuf::from("/x")));
         assert_eq!(c.process_names, ["p"]);
         assert_eq!(c.poll_secs, 5);
+    }
+
+    #[test]
+    fn server_url_is_kept_without_trailing_slashes() {
+        let c = Config::parse("server_url = \"https://a.b/x//\"").unwrap();
+        assert_eq!(c.server_url.as_deref(), Some("https://a.b/x"));
+        assert_eq!(without_trailing_slash("https://a.b"), "https://a.b");
+        assert_eq!(
+            https_or_loopback("http://localhost:1/x").map(String::from),
+            Some("http://localhost:1/x".into())
+        );
+        assert_eq!(https_or_loopback("http://example.com"), None);
+        assert_eq!(https_or_loopback("not a url"), None);
     }
 
     #[test]

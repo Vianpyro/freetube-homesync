@@ -655,8 +655,8 @@ async fn discovery_issuer_mismatch_is_rejected() {
     let base = info.issuer.clone();
     for issuer in [
         "https://evil.example".to_owned(),
-        format!("{base}//"),
         format!("{base}/x"),
+        format!("{base}/x/"),
     ] {
         idp.knob(|k| k.issuer = Some(issuer));
         assert!(discovery_error(&idp, &info).await);

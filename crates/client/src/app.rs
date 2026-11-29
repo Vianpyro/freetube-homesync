@@ -6,7 +6,9 @@ use ftsync_core::merge::Change;
 use ftsync_core::model::Collection;
 
 use crate::auth::AuthError;
-use crate::config::{Config, ConfigError, current_os, freetube_data_dir_candidates};
+use crate::config::{
+    Config, ConfigError, current_os, freetube_data_dir_candidates, without_trailing_slash,
+};
 use crate::engine::{EngineError, Report};
 use crate::server::{SyncError, TokenSource};
 use crate::state::{State, StateError, Store};
@@ -66,19 +68,13 @@ pub fn resolve_data_dir(config: &Config, candidates: &[PathBuf]) -> Result<PathB
         })
 }
 
-/// The server URL without one trailing `/`: the form kept in the config and used as the
-/// keychain account, so every command finds the same entry.
-pub fn normalize_url(url: &str) -> &str {
-    url.strip_suffix('/').unwrap_or(url)
-}
-
-/// The URL rules of `Config`: https, or http on loopback, no credentials. Returns the
-/// normalized URL.
+/// The URL rules of `Config`: https, or http on loopback, no credentials. Returns the URL
+/// without trailing slashes.
 ///
 /// # Errors
 /// `Invalid` naming the rule.
 pub fn check_url(url: &str) -> Result<String, ConfigError> {
-    let url = normalize_url(url);
+    let url = without_trailing_slash(url);
     let mut table = toml::Table::new();
     table.insert("server_url".into(), url.into());
     Config::parse(&table.to_string())?;
@@ -102,7 +98,7 @@ pub fn save_server_url(path: &Path, url: &str) -> Result<(), ConfigError> {
     };
     let invalid = |e: &dyn std::fmt::Display| ConfigError::Invalid(e.to_string());
     let mut table: toml::Table = toml::from_str(&text).map_err(|e| invalid(&e))?;
-    table.insert("server_url".into(), normalize_url(url).into());
+    table.insert("server_url".into(), without_trailing_slash(url).into());
     let out = toml::to_string(&table).map_err(|e| invalid(&e))?;
     Config::parse(&out)?;
     if let Some(parent) = path.parent() {
@@ -498,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn check_url_applies_the_config_rules_and_trims_one_slash() {
+    fn check_url_applies_the_config_rules_and_trims_the_slashes() {
         assert_eq!(check_url("https://a.example").unwrap(), "https://a.example");
         assert_eq!(
             check_url("https://a.example/").unwrap(),
@@ -506,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             check_url("https://a.example//").unwrap(),
-            "https://a.example/"
+            "https://a.example"
         );
         assert!(check_url("http://127.0.0.1:8080").is_ok());
         assert!(matches!(

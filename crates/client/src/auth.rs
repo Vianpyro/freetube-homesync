@@ -28,6 +28,7 @@ use tokio::{
 };
 use url::Url;
 
+use crate::config::{https_or_loopback, without_trailing_slash};
 use crate::server::{SyncError, TokenSource, http_client};
 
 const KEYRING_SERVICE: &str = "freetube-homesync";
@@ -193,23 +194,13 @@ struct Discovery {
     token_endpoint: String,
 }
 
-fn without_slash(s: &str) -> &str {
-    s.strip_suffix('/').unwrap_or(s)
-}
-
 /// https, or http on the loopback host (local test providers).
 fn secure(raw: &str) -> Result<Url, AuthError> {
-    let url = Url::parse(raw).map_err(|_| AuthError::Discovery)?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if loopback => Ok(url),
-        _ => Err(AuthError::Discovery),
-    }
+    https_or_loopback(raw).ok_or(AuthError::Discovery)
 }
 
 fn endpoints(doc: &Discovery, issuer: &str) -> Result<Endpoints, AuthError> {
-    if without_slash(&doc.issuer) != without_slash(issuer) {
+    if without_trailing_slash(&doc.issuer) != without_trailing_slash(issuer) {
         return Err(AuthError::Discovery);
     }
     Ok(Endpoints {
@@ -223,7 +214,7 @@ fn unreachable(e: reqwest::Error) -> AuthError {
 }
 
 async fn discover(http: &Client, issuer: &str) -> Result<Endpoints, AuthError> {
-    let base = without_slash(issuer);
+    let base = without_trailing_slash(issuer);
     secure(base)?;
     let resp = http
         .get(format!("{base}/.well-known/openid-configuration"))
@@ -410,6 +401,10 @@ fn nbf(token: &str) -> Option<f64> {
 
 /// Using a refresh token before its `nbf` makes providers like Rauthy revoke the whole session,
 /// so wait until `nbf` plus some skew has passed.
+///
+/// `nbf` is the provider's clock, `now` ours. Ours behind only delays the refresh (a transient
+/// error until it catches up); ours more than `NBF_SKEW_SECS` ahead lets the refresh go early
+/// and the provider revokes the session: the user must log in again. Keep the clock synced.
 #[allow(clippy::cast_precision_loss)] // Unix seconds fit an f64 exactly for millions of years
 fn too_early(token: &str, now: u64) -> bool {
     nbf(token).is_some_and(|nbf| (now as f64) < nbf + NBF_SKEW_SECS)

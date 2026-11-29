@@ -8,6 +8,8 @@ use ftsync_core::{
 use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
 use serde::de::DeserializeOwned;
 
+use crate::config::without_trailing_slash;
+
 /// No variant carries a response body.
 #[derive(thiserror::Error, Debug)]
 pub enum SyncError {
@@ -68,7 +70,7 @@ impl<T: TokenSource> HttpServer<T> {
         let http = http_client(Duration::from_secs(60))
             .map_err(|_| SyncError::Unreachable("cannot build HTTP client".into()))?;
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: without_trailing_slash(base_url).to_owned(),
             tokens,
             http,
         })
