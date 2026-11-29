@@ -30,7 +30,9 @@ pub struct State {
     pub held: Vec<Change>,
     /// Collections flagged by the mass-deletion guard.
     pub blocked: Vec<Collection>,
-    pub allow_deletions_once: bool,
+    /// Blocked collections whose deletions `confirm-deletions` lets through, once.
+    #[serde(default)]
+    pub allow_deletions: Vec<Collection>,
     /// Written by older versions only; the time of the last sync now lives in `last_sync`.
     #[serde(default)]
     pub last_sync_ms: Option<i64>,
@@ -48,7 +50,7 @@ impl State {
             outbox: BTreeMap::new(),
             held: Vec::new(),
             blocked: Vec::new(),
-            allow_deletions_once: false,
+            allow_deletions: Vec::new(),
             last_sync_ms: None,
         }
     }
@@ -86,6 +88,9 @@ struct OnDisk {
     state: State,
     #[serde(with = "pairs")]
     base: Entries,
+    /// Older versions allowed every blocked collection at once.
+    #[serde(default)]
+    allow_deletions_once: bool,
 }
 
 /// `OnDisk` as written, borrowing: the base runs to megabytes.
@@ -130,7 +135,11 @@ impl Store {
         if disk.state.version != VERSION {
             return Err(StateError::UnknownVersion(disk.state.version));
         }
-        Ok((disk.state, disk.base))
+        let mut state = disk.state;
+        if disk.allow_deletions_once {
+            state.allow_deletions.clone_from(&state.blocked);
+        }
+        Ok((state, disk.base))
     }
 
     pub fn save(&self, state: &State, base: &Entries) -> Result<(), StateError> {
@@ -213,7 +222,7 @@ mod tests {
         );
         assert_eq!(sb.version, 1);
         assert_eq!(sb.cursor, 0);
-        assert!(sb.epoch.is_none() && !sb.first_sync_done && !sb.allow_deletions_once);
+        assert!(sb.epoch.is_none() && !sb.first_sync_done && sb.allow_deletions.is_empty());
         assert!(sb.pending.is_empty() && sb.held.is_empty() && sb.blocked.is_empty());
         assert!(sb.outbox.is_empty());
     }
@@ -225,7 +234,7 @@ mod tests {
         st.cursor = 42;
         st.epoch = Some(Uuid::new_v4());
         st.first_sync_done = true;
-        st.allow_deletions_once = true;
+        st.allow_deletions.push(Collection::Subscriptions);
         st.pending
             .insert(key("a"), change("a", Some(json!({"x": 1}))));
         st.held.push(change("h", Some(json!({"y": 2}))));
@@ -258,6 +267,24 @@ mod tests {
         disk.as_object_mut().unwrap().remove("outbox").unwrap();
         fs::write(&path, disk.to_string()).unwrap();
         assert_eq!(s.load().unwrap(), (st, base));
+    }
+
+    #[test]
+    fn the_old_allow_once_flag_allows_what_is_blocked() {
+        let (_t, s) = store();
+        let (mut st, base) = s.load().unwrap();
+        st.blocked = vec![Collection::Playlists, Collection::PlaylistItems];
+        s.save(&st, &base).unwrap();
+        let path = s.dir.join(FILE);
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let fields = disk.as_object_mut().unwrap();
+        fields.remove("allow_deletions").unwrap();
+        fields.insert("allow_deletions_once".into(), true.into());
+        fs::write(&path, disk.to_string()).unwrap();
+        assert_eq!(s.load().unwrap().0.allow_deletions, st.blocked);
+        fs::write(&path, disk.to_string().replace(":true", ":false")).unwrap();
+        assert!(s.load().unwrap().0.allow_deletions.is_empty());
     }
 
     #[test]

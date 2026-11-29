@@ -301,7 +301,9 @@ fn detect(
             state.outbox.insert(c.key.clone(), c);
         }
     }
-    state.allow_deletions_once = false;
+    // Used by this detection: the allowed deletions went through, or none are left to allow;
+    // a standing permission would defeat the guard.
+    state.allow_deletions.clear();
     state.blocked.clone_from(&blocked);
     (blocked, kept)
 }
@@ -335,18 +337,16 @@ fn without_id(doc: &Option<Value>) -> Option<Value> {
     doc
 }
 
-/// Drops the deletions of mass-deleted collections (unless confirmed once) and returns those
-/// collections. A blocked collection stays blocked while it still loses entries, even once new
+/// Drops the deletions of mass-deleted collections, except those `allow_deletions` lets
+/// through, and returns those collections. A blocked collection stays blocked while it still loses entries, even once new
 /// entries (a reinstall filling up again) dilute the ratio. A file's collections are held
 /// together: a parent deleted while its children are held would drop them everywhere.
 fn guard(base: &Entries, mut d: Diff, state: &State) -> (Diff, Vec<Collection>) {
-    if state.allow_deletions_once {
-        return (d, Vec::new());
-    }
     let mut flagged = mass_deletions(base, &d, GUARD_MIN_ENTRIES, GUARD_MAX_RATIO);
     flagged.extend(state.blocked.iter().filter(|c| deletes_in(&d, **c)));
     // in collection order, each once: files list their collections in that order
-    let flagged = held_back(&flagged);
+    let mut flagged = held_back(&flagged);
+    flagged.retain(|c| !state.allow_deletions.contains(c));
     d.retain(|(k, doc)| doc.is_some() || !flagged.contains(&k.collection));
     (d, flagged)
 }

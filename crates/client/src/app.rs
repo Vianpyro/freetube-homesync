@@ -115,7 +115,7 @@ pub fn save_server_url(path: &Path, url: &str) -> Result<(), ConfigError> {
 pub fn confirm_deletions(store: &Store) -> Result<Vec<Collection>, StateError> {
     let (mut state, base) = store.load()?;
     if !state.blocked.is_empty() {
-        state.allow_deletions_once = true;
+        state.allow_deletions.clone_from(&state.blocked);
         store.save(&state, &base)?;
     }
     Ok(state.blocked)
@@ -341,7 +341,7 @@ mod tests {
         store.save(&st, &Default::default()).unwrap();
         assert_eq!(confirm_deletions(&store).unwrap(), [Collection::Playlists]);
         let (after, _) = store.load().unwrap();
-        assert!(after.allow_deletions_once);
+        assert_eq!(after.allow_deletions, [Collection::Playlists]);
         assert_eq!(after.blocked, [Collection::Playlists]);
     }
 
@@ -351,7 +351,7 @@ mod tests {
         assert!(confirm_deletions(&store).unwrap().is_empty());
         assert!(!store.dir.join("state.json").exists());
         let (st, _) = store.load().unwrap();
-        assert!(!st.allow_deletions_once);
+        assert!(st.allow_deletions.is_empty());
     }
 
     #[test]

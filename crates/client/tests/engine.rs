@@ -416,13 +416,13 @@ async fn confirm_once_lets_them_through() {
     assert_eq!(e.observe().await.unwrap().blocked, blocked, "listed once");
 
     let (mut state, base) = e.store.load().unwrap();
-    state.allow_deletions_once = true;
+    state.allow_deletions.clone_from(&state.blocked);
     e.store.save(&state, &base).unwrap();
     let r = e.observe().await.unwrap();
     assert_eq!((r.pushed, r.blocked.len()), (6, 0));
     assert!(pushed_since(&e, SEEDED).iter().all(|c| c.doc.is_none()));
     let (state, base) = e.store.load().unwrap();
-    assert!(!state.allow_deletions_once && state.blocked.is_empty());
+    assert!(state.allow_deletions.is_empty() && state.blocked.is_empty());
     assert_eq!(base.len(), SEEDED - 6);
     let gone = EntryKey {
         collection: Collection::Playlists,
@@ -430,6 +430,28 @@ async fn confirm_once_lets_them_through() {
         id: "pl-music".into(),
     };
     assert_eq!(e.server.latest(&gone).unwrap().doc, None);
+}
+
+#[tokio::test]
+async fn confirming_some_collections_still_guards_the_others() {
+    let (_t, e) = synced().await;
+    e.data.clear(FileKind::Playlists);
+    e.observe().await.unwrap();
+    app_confirm(&e);
+    // Before the next sync, the profiles go too: they were not confirmed.
+    e.data.clear(FileKind::Profiles);
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.blocked, [Collection::Profiles, Collection::Subscriptions]);
+    let sent = pushed_since(&e, SEEDED);
+    assert_eq!(sent.len(), 6, "the playlists' deletions only");
+    assert!(sent.iter().all(|c| c.key.collection < Collection::Profiles));
+    let state = e.store.load().unwrap().0;
+    assert!(state.allow_deletions.is_empty(), "used once");
+}
+
+fn app_confirm(e: &TestEngine) {
+    let blocked = ftsync_client::app::confirm_deletions(&e.store).unwrap();
+    assert_eq!(blocked, [Collection::Playlists, Collection::PlaylistItems]);
 }
 
 fn favorites(videos: &[&str]) -> Value {

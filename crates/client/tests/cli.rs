@@ -81,7 +81,10 @@ fn confirm_deletions_names_the_blocked_collections() {
     let out = run(t.path(), &["confirm-deletions"]);
     assert!(out.status.success());
     assert!(text(&out.stdout).contains("playlists"));
-    assert!(store.load().unwrap().0.allow_deletions_once);
+    assert_eq!(
+        store.load().unwrap().0.allow_deletions,
+        [Collection::Playlists]
+    );
 }
 
 #[test]
