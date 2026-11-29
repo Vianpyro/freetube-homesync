@@ -227,7 +227,8 @@ pub fn format_blocked(blocked: &[Collection]) -> String {
 }
 
 /// What `ftsync status` prints. Keys and collections only, never a document's content.
-pub fn format_status(config: &Config, state: &State) -> String {
+/// `last_sync` from `Store::last_sync`; older versions kept it in the state.
+pub fn format_status(config: &Config, state: &State, last_sync: Option<i64>) -> String {
     let mut out = vec![
         format!(
             "Serveur : {}",
@@ -236,8 +237,8 @@ pub fn format_status(config: &Config, state: &State) -> String {
         format!("Appareil : {}", state.device_id),
         format!(
             "Dernière synchro : {}",
-            state
-                .last_sync_ms
+            last_sync
+                .or(state.last_sync_ms)
                 .map_or_else(|| "jamais".into(), local_time)
         ),
         format!("À écrire dans FreeTube : {}", state.pending.len()),
@@ -310,16 +311,18 @@ mod tests {
         st.held
             .push(change(Some("pl"), "vid3", Collection::PlaylistItems));
         st.blocked.push(Collection::Playlists);
-        st.last_sync_ms = Some(1_764_331_200_000); // 2025-11-28 12:00 UTC
+        st.last_sync_ms = Some(1_700_000_000_000); // 2023, an older version's record
         let config = Config {
             server_url: Some("https://sync.example".into()),
             ..Config::default()
         };
-        let text = format_status(&config, &st);
+        let text = format_status(&config, &st, Some(1_764_331_200_000)); // 2025-11-28 12:00 UTC
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("Serveur : https://sync.example"), "{text}");
         assert!(text.contains(&st.device_id.to_string()), "{text}");
         assert!(text.contains("Dernière synchro : 2025-11-"), "{text}");
+        let legacy = format_status(&config, &st, None);
+        assert!(legacy.contains("Dernière synchro : 2023-"), "{legacy}");
         assert!(text.contains("À écrire dans FreeTube : 1"), "{text}");
         assert!(text.contains("À envoyer au serveur : 1"), "{text}");
         assert!(text.contains("Changements écartés : 1"), "{text}");
@@ -331,7 +334,7 @@ mod tests {
     #[test]
     fn status_of_a_fresh_install() {
         let (_t, _s, st) = state();
-        let text = format_status(&Config::default(), &st);
+        let text = format_status(&Config::default(), &st, None);
         assert!(text.contains("Serveur : non configuré"), "{text}");
         assert!(text.contains("Dernière synchro : jamais"), "{text}");
         assert!(!text.contains("confirm-deletions"), "{text}");

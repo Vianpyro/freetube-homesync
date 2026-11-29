@@ -60,6 +60,14 @@ pub struct Report {
 
 type Diff = Vec<(EntryKey, Option<Value>)>;
 
+/// What detection left on disk, and what the network steps need from it.
+struct Checkpoint {
+    state: State,
+    base: Entries,
+    local: Entries,
+    blocked: Vec<Collection>,
+}
+
 pub fn extract_all(files: &BTreeMap<FileKind, Datafile>) -> Entries {
     files
         .iter()
@@ -132,17 +140,39 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         Ok(true)
     }
 
-    /// Detection is saved before any network call, so an edit keeps the id and time it was
-    /// detected with until the server acknowledges it; an error later keeps that checkpoint.
-    async fn cycle(&self, restart: bool) -> Result<Report, EngineError> {
-        let (mut state, base) = self.store.load()?;
+    /// Steps 2–4, saved before any network call so an edit keeps the id and time it was
+    /// detected with until the server acknowledges it. An idle poll changes nothing and writes
+    /// nothing: the state file runs to megabytes.
+    fn checkpoint(&self, restart: bool) -> Result<Checkpoint, EngineError> {
+        let (loaded, old_base) = self.store.load()?;
+        let mut state = loaded.clone();
         if restart {
             start_over(&mut state);
         }
         let local = extract_all(&self.data.read_all()?);
-        let blocked = detect(&mut state, &base, &local, (self.clock)());
-        let base = next_base(&base, &local, &blocked);
-        self.store.save(&state, &base)?;
+        let blocked = detect(&mut state, &old_base, &local, (self.clock)());
+        let base = next_base(&old_base, &local, &blocked);
+        if state != loaded || base != old_base {
+            self.store.save(&state, &base)?;
+        }
+        Ok(Checkpoint {
+            state,
+            base,
+            local,
+            blocked,
+        })
+    }
+
+    /// An error after the checkpoint keeps it; the state is saved again only if the server
+    /// moved it.
+    async fn cycle(&self, restart: bool) -> Result<Report, EngineError> {
+        let Checkpoint {
+            mut state,
+            base,
+            local,
+            blocked,
+        } = self.checkpoint(restart)?;
+        let saved = state.clone();
         let info = self.server.info().await?;
         detect_epoch(&mut state, &info);
         union(&mut state, &local);
@@ -154,8 +184,10 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         self.pull_all(&info, &base, &mut state, &mut report).await?;
         state.epoch = Some(info.epoch);
         state.first_sync_done = true;
-        state.last_sync_ms = Some((self.clock)());
-        self.store.save(&state, &base)?;
+        if state != saved {
+            self.store.save(&state, &base)?;
+        }
+        self.store.save_last_sync((self.clock)())?;
         Ok(report)
     }
 

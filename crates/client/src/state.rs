@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 const VERSION: u32 = 1;
 const FILE: &str = "state.json";
+const LAST_SYNC: &str = "last_sync";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct State {
@@ -30,7 +31,7 @@ pub struct State {
     /// Collections flagged by the mass-deletion guard.
     pub blocked: Vec<Collection>,
     pub allow_deletions_once: bool,
-    /// Milliseconds since the Unix epoch of the last successful `observe`.
+    /// Written by older versions only; the time of the last sync now lives in `last_sync`.
     #[serde(default)]
     pub last_sync_ms: Option<i64>,
 }
@@ -79,12 +80,25 @@ mod pairs {
 }
 
 /// The whole persisted document: state and base in one file, so one rename commits both.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct OnDisk {
     #[serde(flatten)]
     state: State,
     #[serde(with = "pairs")]
     base: Entries,
+}
+
+/// `OnDisk` as written, borrowing: the base runs to megabytes.
+#[derive(Serialize)]
+struct OnDiskRef<'a> {
+    #[serde(flatten)]
+    state: &'a State,
+    #[serde(serialize_with = "base_pairs")]
+    base: &'a Entries,
+}
+
+fn base_pairs<S: serde::Serializer>(base: &&Entries, s: S) -> Result<S::Ok, S::Error> {
+    pairs::serialize(base, s)
 }
 
 /// Carries no document content: states hold the user's data.
@@ -121,11 +135,8 @@ impl Store {
 
     pub fn save(&self, state: &State, base: &Entries) -> Result<(), StateError> {
         fs::create_dir_all(&self.dir)?;
-        let json = serde_json::to_vec(&OnDisk {
-            state: state.clone(),
-            base: base.clone(),
-        })
-        .map_err(|_| StateError::Corrupt)?;
+        let json =
+            serde_json::to_vec(&OnDiskRef { state, base }).map_err(|_| StateError::Corrupt)?;
         let tmp = self.dir.join(format!("{FILE}.tmp"));
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&json)?;
@@ -133,6 +144,24 @@ impl Store {
         drop(f);
         fs::rename(&tmp, self.dir.join(FILE))?;
         Ok(())
+    }
+
+    /// The time of the last successful sync, in its own small file so that recording it does
+    /// not rewrite the state. Not synced to disk: losing it only shows an older time.
+    ///
+    /// # Errors
+    /// `Io` when the file cannot be written.
+    pub fn save_last_sync(&self, ms: i64) -> Result<(), StateError> {
+        fs::create_dir_all(&self.dir)?;
+        Ok(fs::write(self.dir.join(LAST_SYNC), ms.to_string())?)
+    }
+
+    /// Milliseconds since the Unix epoch; `None` when never recorded or unreadable.
+    pub fn last_sync(&self) -> Option<i64> {
+        fs::read_to_string(self.dir.join(LAST_SYNC))
+            .ok()?
+            .parse()
+            .ok()
     }
 }
 
@@ -247,6 +276,21 @@ mod tests {
         fs::write(s.dir.join(FILE), "{ not json").unwrap();
         assert!(matches!(s.load(), Err(StateError::Corrupt)));
         assert_eq!(fs::read_to_string(s.dir.join(FILE)).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn last_sync_has_its_own_file() {
+        let (_t, s) = store();
+        assert_eq!(s.last_sync(), None);
+        s.save_last_sync(1_764_300_000_000).unwrap();
+        assert_eq!(s.last_sync(), Some(1_764_300_000_000));
+        assert!(!s.dir.join(FILE).exists());
+        fs::write(s.dir.join(LAST_SYNC), "junk").unwrap();
+        assert_eq!(s.last_sync(), None);
+        let blocked = Store {
+            dir: s.dir.join(LAST_SYNC),
+        };
+        assert!(matches!(blocked.save_last_sync(1), Err(StateError::Io(_))));
     }
 
     #[test]

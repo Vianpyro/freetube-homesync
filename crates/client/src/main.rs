@@ -107,7 +107,10 @@ async fn dispatch(command: Cmd, config: &Config, dir: &Path) -> Res<()> {
 }
 
 fn status(config: &Config, store: &Store) -> Res<()> {
-    println!("{}", format_status(config, &store.load()?.0));
+    println!(
+        "{}",
+        format_status(config, &store.load()?.0, store.last_sync())
+    );
     Ok(())
 }
 

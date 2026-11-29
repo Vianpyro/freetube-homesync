@@ -181,7 +181,7 @@ async fn local_edit_is_pushed_and_base_advances() {
     assert_eq!(*e.server.pulls.lock().unwrap(), [(0, MAX_PULL_LIMIT)]);
     let (state, base) = e.store.load().unwrap();
     assert!(state.first_sync_done && state.pending.is_empty());
-    assert_eq!(state.last_sync_ms, Some(t1()));
+    assert_eq!(e.store.last_sync(), Some(t1()));
     assert_eq!(
         (state.cursor, state.epoch, base.len()),
         (SEEDED as i64, Some(E1), SEEDED)
@@ -1149,4 +1149,51 @@ async fn two_devices_converge_through_apply() {
         let r = e.apply(&closed()).await.unwrap();
         assert_eq!((r.pushed, r.pulled, r.applied), (0, 0, false));
     }
+}
+
+/// An old mtime on the state file, so a rewrite shows whatever the clock's resolution.
+fn age_state_file(e: &TestEngine) -> std::time::SystemTime {
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let f = fs::File::options()
+        .write(true)
+        .open(e.store.dir.join("state.json"))
+        .unwrap();
+    f.set_modified(old).unwrap();
+    old
+}
+
+fn state_mtime(e: &TestEngine) -> std::time::SystemTime {
+    fs::metadata(e.store.dir.join("state.json"))
+        .unwrap()
+        .modified()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_idle_poll_does_not_rewrite_the_state() {
+    let (_t, mut e) = synced().await;
+    let old = age_state_file(&e);
+    e.clock = t2;
+    e.observe().await.unwrap();
+    assert_eq!(state_mtime(&e), old, "observe");
+    assert_eq!(e.store.last_sync(), Some(t2()));
+    e.apply(&closed()).await.unwrap();
+    assert_eq!(state_mtime(&e), old, "apply");
+
+    // A pulled change moves the cursor: saved once, after the pull.
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.observe().await.unwrap();
+    assert_ne!(state_mtime(&e), old);
+    assert_eq!(e.store.load().unwrap().0.cursor, SEEDED as i64 + 1);
+
+    // A local edit is checkpointed before the network, even if the server is down.
+    let old = age_state_file(&e);
+    e.server.down.store(true, Ordering::SeqCst);
+    e.data.put(FileKind::History, history("vid2", 300));
+    assert!(e.observe().await.is_err());
+    assert_ne!(state_mtime(&e), old);
 }
