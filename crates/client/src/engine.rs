@@ -220,7 +220,7 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         if state != saved {
             self.store.save(&state, &base)?;
         }
-        self.store.save_last_sync((self.clock)())?;
+        self.store.save_last_sync((self.clock)());
         Ok(report)
     }
 

@@ -1441,3 +1441,15 @@ async fn an_edit_of_a_written_value_is_still_pushed() {
         Some(history("vid1", 1500))
     );
 }
+
+#[tokio::test]
+async fn an_unrecordable_sync_time_does_not_fail_the_sync() {
+    let (_t, mut e) = synced().await;
+    fs::remove_file(e.store.dir.join("last_sync")).unwrap();
+    fs::create_dir(e.store.dir.join("last_sync")).unwrap();
+    e.data.put(FileKind::History, history("vid1", 300));
+    e.clock = t2;
+    assert_eq!(e.observe().await.unwrap().pushed, 1);
+    assert!(e.apply(&closed()).await.is_ok());
+    assert_eq!(e.store.last_sync(), None);
+}

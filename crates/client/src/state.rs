@@ -167,13 +167,20 @@ impl Store {
     }
 
     /// The time of the last successful sync, in its own small file so that recording it does
-    /// not rewrite the state. Not synced to disk: losing it only shows an older time.
-    ///
-    /// # Errors
-    /// `Io` when the file cannot be written.
-    pub fn save_last_sync(&self, ms: i64) -> Result<(), StateError> {
+    /// not rewrite the state. Best effort: failing to record it only shows an older time, so
+    /// it is logged and never fails the sync. Replaced by a rename, never left half written;
+    /// not synced to disk.
+    pub fn save_last_sync(&self, ms: i64) {
+        if let Err(e) = self.write_last_sync(ms) {
+            tracing::warn!("time of the last sync not recorded: {e}");
+        }
+    }
+
+    fn write_last_sync(&self, ms: i64) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        Ok(fs::write(self.dir.join(LAST_SYNC), ms.to_string())?)
+        let tmp = self.dir.join(format!("{LAST_SYNC}.tmp"));
+        fs::write(&tmp, ms.to_string())?;
+        fs::rename(&tmp, self.dir.join(LAST_SYNC))
     }
 
     /// Milliseconds since the Unix epoch; `None` when never recorded or unreadable.
@@ -322,7 +329,7 @@ mod tests {
     fn last_sync_has_its_own_file() {
         let (_t, s) = store();
         assert_eq!(s.last_sync(), None);
-        s.save_last_sync(1_764_300_000_000).unwrap();
+        s.save_last_sync(1_764_300_000_000);
         assert_eq!(s.last_sync(), Some(1_764_300_000_000));
         assert!(!s.dir.join(FILE).exists());
         fs::write(s.dir.join(LAST_SYNC), "junk").unwrap();
@@ -330,7 +337,11 @@ mod tests {
         let blocked = Store {
             dir: s.dir.join(LAST_SYNC),
         };
-        assert!(matches!(blocked.save_last_sync(1), Err(StateError::Io(_))));
+        assert!(blocked.write_last_sync(1).is_err());
+        blocked.save_last_sync(1); // logged, not an error
+        fs::remove_file(s.dir.join(LAST_SYNC)).unwrap();
+        fs::create_dir(s.dir.join(LAST_SYNC)).unwrap();
+        assert!(s.write_last_sync(2).is_err(), "a directory in the way");
     }
 
     #[test]
