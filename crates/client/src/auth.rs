@@ -560,12 +560,18 @@ impl<S: SecretStore> TokenSource for OidcTokens<S> {
         self.renew(&mut cached).await
     }
 
-    /// After a 401: a still-fresh access token was refused on its own merits, and refreshing
-    /// would only spend the refresh token, so that is `Unauthorized` at once.
+    /// After a 401. A token still fresh by our clock was refused anyway (clock skew, revoked
+    /// session): forget it and report a transient error, so the next `token()` renews behind
+    /// the `nbf` gate, instead of spending the refresh token now. A truly revoked session then
+    /// fails the renewal and asks for a new login.
     async fn refresh(&self) -> Result<String, SyncError> {
         let mut cached = self.cached.lock().await;
         if usable(cached.as_ref()).is_some() {
-            return Err(SyncError::Unauthorized);
+            *cached = None;
+            self.store.clear(Slot::Access)?;
+            return Err(SyncError::Unreachable(
+                "access token refused, retrying".into(),
+            ));
         }
         self.renew(&mut cached).await
     }

@@ -1,4 +1,6 @@
 //! OIDC login against a mini identity provider on 127.0.0.1; the "browser" is a reqwest GET.
+mod common;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -17,7 +19,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ftsync_client::{
     auth::{AuthError, OidcTokens, SecretStore, Slot, logout},
-    server::{SyncError, TokenSource},
+    server::{HttpServer, SyncError, SyncServer, TokenSource},
 };
 use ftsync_core::ServerInfo;
 use serde_json::json;
@@ -839,25 +841,59 @@ async fn refresh_after_nbf_works() {
     assert_eq!(store.value(), Some(idp.valid_refresh()));
 }
 
+const REFUSED: &str = "access token refused, retrying";
+
 #[tokio::test]
 async fn forced_refresh_with_valid_access_token_does_not_burn_refresh_token() {
     let (idp, info) = idp().await;
+    // a refresh token that must not be used for an hour
+    idp.knob(|k| k.nbf_in = Some(3600));
     let store = Mem::default();
     let tokens = OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
         .await
         .unwrap();
-    // the sync server said 401 although at-1 has 300 s left: not the refresh token's problem
+    // the sync server said 401 although at-1 has 300 s left: drop it and retry, transiently
+    assert!(matches!(tokens.refresh().await, Err(SyncError::Unreachable(m)) if m == REFUSED));
+    assert_eq!(store.slot(Slot::Access), None, "refused token forgotten");
+    // the next token goes through renew, still behind the nbf gate
     assert!(matches!(
-        tokens.refresh().await,
-        Err(SyncError::Unauthorized)
-    ));
-    let again = OidcTokens::resume(&info, store.clone()).await.unwrap();
-    assert!(matches!(
-        again.refresh().await,
-        Err(SyncError::Unauthorized)
+        tokens.token().await,
+        Err(SyncError::Unreachable(m)) if m == "refresh token not yet valid"
     ));
     assert_eq!(idp.grants(), vec!["authorization_code"]);
-    assert_eq!(store.value().as_deref(), Some("rt-1"));
+    assert_eq!(store.value(), Some(idp.valid_refresh()));
+}
+
+#[tokio::test]
+async fn sync_server_401_on_a_fresh_access_token_retries_with_a_new_one() {
+    let (idp, info) = idp().await;
+    let store = Mem::with("rt-0");
+    let saved = json!({"token": "at-old", "exp": unix_now() + 300}).to_string();
+    store.set(Slot::Access, &saved).unwrap();
+    let sync = common::Stub::default();
+    let url = sync.serve().await;
+    sync.queue(
+        "/v1/changes",
+        &[(401, "{}"), (200, r#"{"seq":7,"superseded":[]}"#)],
+    );
+    let tokens = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    let server = HttpServer::new(&url, tokens).unwrap();
+
+    let first = server.push(&[]).await;
+    assert!(
+        matches!(&first, Err(SyncError::Unreachable(m)) if m == REFUSED),
+        "{:?}",
+        first.err()
+    );
+    assert_eq!(store.slot(Slot::Access), None);
+    assert!(idp.grants().is_empty());
+
+    assert_eq!(server.push(&[]).await.unwrap().seq, 7);
+    assert_eq!(idp.grants(), vec!["refresh_token"]);
+    assert_eq!(
+        sync.hits("/v1/changes"),
+        vec![Some("Bearer at-old".into()), Some("Bearer at-1".into())]
+    );
 }
 
 #[tokio::test]
