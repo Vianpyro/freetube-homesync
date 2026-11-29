@@ -273,7 +273,7 @@ async fn login_full_flow_stores_refresh_token() {
     let (idp, info) = idp().await;
     let page = Page::default();
     let store = Mem::default();
-    let tokens = OidcTokens::login(&info, store.clone(), browser(&page))
+    let tokens = OidcTokens::login(&info, store.clone(), 0, browser(&page))
         .await
         .unwrap();
     assert_eq!(store.value().as_deref(), Some("rt-1"));
@@ -300,10 +300,10 @@ async fn login_full_flow_stores_refresh_token() {
 async fn pkce_verifier_matches_challenge() {
     let (idp, info) = idp().await;
     let page = Page::default();
-    OidcTokens::login(&info, Mem::default(), browser(&page))
+    OidcTokens::login(&info, Mem::default(), 0, browser(&page))
         .await
         .unwrap();
-    OidcTokens::login(&info, Mem::default(), browser(&page))
+    OidcTokens::login(&info, Mem::default(), 0, browser(&page))
         .await
         .unwrap();
     let pkce = idp.pkce.lock().unwrap().clone();
@@ -320,7 +320,7 @@ async fn state_mismatch_is_rejected() {
     let (idp, info) = idp().await;
     idp.knob(|k| k.tamper_state = true);
     let page = Page::default();
-    let err = OidcTokens::login(&info, Mem::default(), browser(&page)).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, browser(&page)).await;
     assert!(matches!(err, Err(AuthError::StateMismatch)));
     assert_ne!(landed(&page).await.1, SUCCESS_PAGE);
     assert!(idp.grants().is_empty(), "the code is never exchanged");
@@ -341,7 +341,7 @@ async fn forged_callback_without_state_is_rejected() {
             true
         }
     };
-    let err = OidcTokens::login(&info, Mem::default(), forger).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, forger).await;
     assert!(matches!(err, Err(AuthError::StateMismatch)));
     let (status, body) = landed(&page).await;
     assert_eq!(status, 400);
@@ -354,7 +354,7 @@ async fn denied_login_does_not_echo_the_provider() {
     let (idp, info) = idp().await;
     idp.knob(|k| k.deny = true);
     let page = Page::default();
-    let err = OidcTokens::login(&info, Mem::default(), browser(&page)).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, browser(&page)).await;
     assert!(matches!(err, Err(AuthError::Denied)));
     assert!(!landed(&page).await.1.contains("secret"));
 }
@@ -385,7 +385,9 @@ async fn non_callback_paths_are_ignored() {
         }
     };
     let store = Mem::default();
-    OidcTokens::login(&info, store.clone(), open).await.unwrap();
+    OidcTokens::login(&info, store.clone(), 0, open)
+        .await
+        .unwrap();
     assert_eq!(*probes.lock().unwrap(), vec![404, 404]);
     assert_eq!(landed(&page).await, (200, SUCCESS_PAGE.into()));
     assert_eq!(store.value().as_deref(), Some("rt-1"));
@@ -396,7 +398,7 @@ async fn login_without_refresh_token_fails() {
     let (idp, info) = idp().await;
     idp.knob(|k| k.no_refresh = true);
     let store = Mem::default();
-    let err = OidcTokens::login(&info, store.clone(), browser(&Page::default())).await;
+    let err = OidcTokens::login(&info, store.clone(), 0, browser(&Page::default())).await;
     assert!(matches!(err, Err(AuthError::NoRefreshToken)));
     assert_eq!(store.value(), None);
 }
@@ -405,8 +407,44 @@ async fn login_without_refresh_token_fails() {
 async fn rejected_code_exchange_carries_only_the_status() {
     let (idp, info) = idp().await;
     idp.knob(|k| k.token_status = Some(400));
-    let err = OidcTokens::login(&info, Mem::default(), browser(&Page::default())).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, browser(&Page::default())).await;
     assert!(matches!(err, Err(AuthError::Rejected(400))));
+}
+
+#[tokio::test]
+async fn fixed_port_is_the_redirect_port() {
+    let (idp, info) = idp().await;
+    let port = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    OidcTokens::login(&info, Mem::default(), port, browser(&Page::default()))
+        .await
+        .unwrap();
+    let q = idp.authorize_queries.lock().unwrap()[0].clone();
+    assert_eq!(
+        q["redirect_uri"],
+        format!("http://127.0.0.1:{port}/callback")
+    );
+}
+
+#[tokio::test]
+async fn occupied_port_is_port_in_use() {
+    let (idp, info) = idp().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let opened = AtomicBool::new(false);
+    let err = OidcTokens::login(&info, Mem::default(), port, |_: &str| {
+        opened.store(true, Ordering::SeqCst);
+        true
+    })
+    .await;
+    assert!(matches!(err, Err(AuthError::PortInUse(p)) if p == port));
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "browser opened without a callback server"
+    );
+    assert!(idp.authorize_queries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -419,7 +457,7 @@ async fn timeout_when_browser_never_returns() {
         *started.lock().unwrap() = Some(tokio::time::Instant::now());
         false
     };
-    let err = OidcTokens::login(&info, Mem::default(), open).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, open).await;
     assert!(matches!(err, Err(AuthError::Timeout)));
     let waited = started.lock().unwrap().unwrap().elapsed();
     assert!(waited >= std::time::Duration::from_secs(300), "{waited:?}");
@@ -529,7 +567,7 @@ async fn token_endpoint_redirect_is_not_followed() {
     let (idp, info) = idp().await;
     let (stolen, hits) = sink().await;
     idp.knob(|k| k.token_redirect = Some(stolen));
-    let err = OidcTokens::login(&info, Mem::default(), browser(&Page::default())).await;
+    let err = OidcTokens::login(&info, Mem::default(), 0, browser(&Page::default())).await;
     assert!(matches!(err, Err(AuthError::Rejected(307))));
     let (tokens, _) = resumed(&idp, &info).await;
     assert!(matches!(tokens.token().await, Err(SyncError::Server(307))));

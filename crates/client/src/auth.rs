@@ -70,6 +70,9 @@ pub enum AuthError {
     /// The local callback server could not start.
     #[error("local callback server: {0}")]
     Callback(String),
+    /// The fixed callback port could not be bound (taken by another program, or reserved).
+    #[error("callback port {0} is already in use")]
+    PortInUse(u16),
 }
 
 impl From<AuthError> for SyncError {
@@ -316,17 +319,23 @@ impl<S: SecretStore> OidcTokens<S> {
     /// Logs in through the browser: `open(url)` should show `url` to the user; when it returns
     /// false the login still waits (the caller prints the URL instead).
     ///
+    /// The callback listens on `127.0.0.1:<port>`, so `http://127.0.0.1:<port>/callback` must be
+    /// a registered redirect URI (providers like Rauthy accept no port wildcard). `port` 0 picks
+    /// a free port, for providers that allow any loopback port (RFC 8252).
+    ///
     /// # Errors
-    /// Any `AuthError`; nothing is stored unless the whole flow succeeds.
+    /// `PortInUse` when `port` cannot be bound; any other `AuthError`. Nothing is stored unless
+    /// the whole flow succeeds.
     pub async fn login(
         info: &ServerInfo,
         store: S,
+        port: u16,
         open: impl Fn(&str) -> bool,
     ) -> Result<Self, AuthError> {
         let (tokens, authorization) = Self::connect(info, store).await?;
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind(("127.0.0.1", port))
             .await
-            .map_err(|e| AuthError::Callback(e.to_string()))?;
+            .map_err(|_| AuthError::PortInUse(port))?;
         let port = listener
             .local_addr()
             .map_err(|e| AuthError::Callback(e.to_string()))?

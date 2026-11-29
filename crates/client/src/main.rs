@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand};
 use ftsync_client::{
     app::{
         Anonymous, TickResult, blocked_in, check_url, collection_name, confirm_deletions,
-        format_blocked, format_status, format_tick, normalize_url, now_ms, resolve_data_dir,
-        save_server_url, tick_line,
+        format_blocked, format_status, format_tick, login_failure, normalize_url, now_ms,
+        resolve_data_dir, save_server_url, tick_line,
     },
     auth::{AuthError, KeyringStore, OidcTokens, SecretStore},
     config::{Config, client_dir, current_os, freetube_data_dir_candidates},
@@ -97,7 +97,7 @@ async fn dispatch(command: Cmd, config: &Config, dir: &Path) -> Res<()> {
         dir: dir.to_owned(),
     };
     match command {
-        Cmd::Login { server_url } => login(&server_url, &dir.join("config.toml")).await,
+        Cmd::Login { server_url } => login(&server_url, config, &dir.join("config.toml")).await,
         Cmd::Sync => sync_once(config, dir).await,
         Cmd::Run => run(config, dir).await,
         Cmd::Status => status(config, &store),
@@ -118,11 +118,13 @@ fn server_url(config: &Config) -> Res<&str> {
         .ok_or("Aucun serveur configuré : lancez `ftsync login <url>`.")?)
 }
 
-async fn login(url: &str, config_path: &Path) -> Res<()> {
+async fn login(url: &str, config: &Config, config_path: &Path) -> Res<()> {
     let url = check_url(url)?;
     let url = url.as_str();
     let info = checked_info(url).await?;
-    authenticate(&info, url).await?;
+    authenticate(&info, url, config.callback_port)
+        .await
+        .map_err(login_failure)?;
     save_server_url(config_path, url)?;
     println!("Connecté à {url}.");
     Ok(())
@@ -133,11 +135,11 @@ async fn checked_info(url: &str) -> Res<ServerInfo> {
 }
 
 /// The browser round trip; the refresh token lands in the keychain under the server URL.
-async fn authenticate(info: &ServerInfo, url: &str) -> Result<(), AuthError> {
+async fn authenticate(info: &ServerInfo, url: &str, port: u16) -> Result<(), AuthError> {
     let keyring = KeyringStore {
         account: url.to_owned(),
     };
-    OidcTokens::login(info, keyring, |link| {
+    OidcTokens::login(info, keyring, port, |link| {
         println!("Ouvrez ce lien pour vous connecter : {link}");
         webbrowser::open(link).is_ok()
     })

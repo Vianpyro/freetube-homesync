@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 use ftsync_core::merge::Change;
 use ftsync_core::model::Collection;
 
+use crate::auth::AuthError;
 use crate::config::{Config, ConfigError};
 use crate::engine::{EngineError, Report};
 use crate::server::{SyncError, TokenSource};
@@ -16,6 +17,18 @@ use crate::sync::Phase;
     "Dossier de données FreeTube introuvable. Emplacements essayés : {0}. Indiquez `data_dir` dans config.toml."
 )]
 pub struct NoDataDir(pub String);
+
+/// What a failed `ftsync login` reports: a taken callback port is the one failure the user
+/// fixes by hand, so it says how.
+pub fn login_failure(e: AuthError) -> Box<dyn std::error::Error> {
+    match e {
+        AuthError::PortInUse(p) => {
+            format!("Le port {p} est déjà utilisé : changez `callback_port` dans config.toml.")
+                .into()
+        }
+        e => e.into(),
+    }
+}
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
@@ -251,6 +264,18 @@ mod tests {
     use ftsync_core::model::EntryKey;
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn login_failure_explains_a_taken_port() {
+        assert_eq!(
+            login_failure(AuthError::PortInUse(47821)).to_string(),
+            "Le port 47821 est déjà utilisé : changez `callback_port` dans config.toml."
+        );
+        assert_eq!(
+            login_failure(AuthError::Timeout).to_string(),
+            "login timed out"
+        );
+    }
 
     fn change(parent: Option<&str>, id: &str, collection: Collection) -> Change {
         Change {

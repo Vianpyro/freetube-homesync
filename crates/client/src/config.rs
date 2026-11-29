@@ -29,6 +29,9 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     pub process_names: Vec<String>,
     pub poll_secs: u64,
+    /// Loopback port of the login callback: `http://127.0.0.1:<port>/callback` must be a
+    /// registered redirect URI at the identity provider.
+    pub callback_port: u16,
 }
 
 impl Default for Config {
@@ -38,6 +41,7 @@ impl Default for Config {
             data_dir: None,
             process_names: default_process_names(),
             poll_secs: 30,
+            callback_port: 47821,
         }
     }
 }
@@ -72,6 +76,11 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
     }
     if config.poll_secs == 0 {
         return Err(invalid("poll_secs must be >= 1".into()));
+    }
+    if config.callback_port < 1024 {
+        return Err(invalid(
+            "callback_port must be between 1024 and 65535".into(),
+        ));
     }
     if config.process_names.is_empty() || config.process_names.iter().any(|n| n.trim().is_empty()) {
         return Err(invalid(
@@ -270,6 +279,21 @@ mod tests {
             client_dir_from(None),
             Err(ConfigError::NoConfigDir)
         ));
+    }
+
+    #[test]
+    fn callback_port_defaults_and_must_be_unprivileged() {
+        assert_eq!(Config::parse("").unwrap().callback_port, 47821);
+        for ok in [1024, 8080, 65535] {
+            let c = Config::parse(&format!("callback_port = {ok}")).unwrap();
+            assert_eq!(c.callback_port, ok);
+        }
+        for bad in ["0", "80", "1023", "65536", "-1"] {
+            let e = Config::parse(&format!("callback_port = {bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("callback_port"), "{bad}: {e}");
+        }
     }
 
     #[test]
