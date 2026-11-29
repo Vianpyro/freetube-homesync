@@ -385,6 +385,13 @@ fn usable(cached: Option<&Access>) -> Option<String> {
         .map(|a| a.token.clone())
 }
 
+/// The access token in `Slot::Access`. Best effort: an unreadable or corrupt one only costs a
+/// refresh.
+fn saved_access(store: &impl SecretStore) -> Option<Access> {
+    let json = store.get(Slot::Access).ok()??;
+    serde_json::from_str(&json).ok()
+}
+
 #[derive(Deserialize)]
 struct Claims {
     nbf: Option<f64>,
@@ -475,9 +482,7 @@ impl<S: SecretStore> OidcTokens<S> {
         if store.get(Slot::Refresh)?.is_none() {
             return Err(AuthError::NotLoggedIn);
         }
-        // a corrupt saved access token only costs a refresh
-        let saved = store.get(Slot::Access)?;
-        let access = saved.and_then(|json| serde_json::from_str(&json).ok());
+        let access = saved_access(&store);
         let tokens = Self::connect(info, store).await?.0;
         *tokens.cached.lock().await = access;
         Ok(tokens)
@@ -529,7 +534,14 @@ impl<S: SecretStore> OidcTokens<S> {
         Ok(access)
     }
 
+    /// Another process may have renewed already: its fresh access token is adopted, which also
+    /// spares a refresh token that rotation has made stale for us.
     async fn renew(&self, cached: &mut Option<Access>) -> Result<String, SyncError> {
+        let saved = saved_access(&self.store);
+        if let Some(token) = usable(saved.as_ref()) {
+            *cached = saved;
+            return Ok(token);
+        }
         let refresh = self
             .store
             .get(Slot::Refresh)?

@@ -990,3 +990,21 @@ async fn discovery_failure_is_reported() {
     info.issuer = format!("{}/nowhere", info.issuer);
     assert!(discovery_error(&idp, &info).await);
 }
+
+#[tokio::test]
+async fn a_process_adopts_the_access_token_another_one_renewed() {
+    let (idp, info) = idp().await;
+    let store = Mem::with(&idp.valid_refresh());
+    let stale = json!({"token": "old", "exp": unix_now() + 29}).to_string();
+    store.set(Slot::Access, &stale).unwrap();
+    let a = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    let b = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    assert_eq!(a.token().await.unwrap(), "at-1");
+    // B's cache still holds the expired token, and A rotated the refresh token B read.
+    assert_eq!(b.token().await.unwrap(), "at-1");
+    assert_eq!(idp.grants(), vec!["refresh_token"], "B never calls the IdP");
+    assert_eq!(b.token().await.unwrap(), "at-1", "and keeps it in memory");
+    store.clear(Slot::Access).unwrap();
+    assert_eq!(b.token().await.unwrap(), "at-1");
+    assert_eq!(idp.grants().len(), 1);
+}
