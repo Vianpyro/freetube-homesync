@@ -1,0 +1,404 @@
+//! The testable parts of the `ftsync` commands; `main.rs` only wires them to the OS.
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Local};
+use ftsync_core::merge::Change;
+use ftsync_core::model::Collection;
+
+use crate::config::{Config, ConfigError};
+use crate::engine::Report;
+use crate::server::{SyncError, TokenSource};
+use crate::state::{State, StateError, Store};
+use crate::sync::Phase;
+
+#[derive(thiserror::Error, Debug)]
+#[error(
+    "Dossier de données FreeTube introuvable. Emplacements essayés : {0}. Indiquez `data_dir` dans config.toml."
+)]
+pub struct NoDataDir(pub String);
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// `data_dir` from the config, else the first candidate that exists.
+///
+/// # Errors
+/// `NoDataDir`, listing the candidates, when none exists.
+pub fn resolve_data_dir(config: &Config, candidates: &[PathBuf]) -> Result<PathBuf, NoDataDir> {
+    if let Some(dir) = &config.data_dir {
+        return Ok(dir.clone());
+    }
+    candidates
+        .iter()
+        .find(|p| p.is_dir())
+        .cloned()
+        .ok_or_else(|| {
+            let tried: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
+            NoDataDir(tried.join(", "))
+        })
+}
+
+/// The URL rules of `Config`: https, or http on loopback, no credentials.
+///
+/// # Errors
+/// `Invalid` naming the rule.
+pub fn check_url(url: &str) -> Result<(), ConfigError> {
+    let mut table = toml::Table::new();
+    table.insert("server_url".into(), url.into());
+    Config::parse(&table.to_string()).map(drop)
+}
+
+/// Writes `server_url` into the config file, keeping its other keys. The file is parsed and
+/// written back as TOML, so its comments and layout are lost; the result is validated first.
+///
+/// # Errors
+/// `Invalid` for a bad URL or an unreadable config, `Io` when the file cannot be read or written.
+pub fn save_server_url(path: &Path, url: &str) -> Result<(), ConfigError> {
+    let io = |source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io(e)),
+    };
+    let invalid = |e: &dyn std::fmt::Display| ConfigError::Invalid(e.to_string());
+    let mut table: toml::Table = toml::from_str(&text).map_err(|e| invalid(&e))?;
+    table.insert("server_url".into(), url.into());
+    let out = toml::to_string(&table).map_err(|e| invalid(&e))?;
+    Config::parse(&out)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    std::fs::write(path, out).map_err(io)
+}
+
+/// Allows the next sync to delete what the guard blocked; returns those collections.
+///
+/// # Errors
+/// Any `StateError` from loading or saving.
+pub fn confirm_deletions(store: &Store) -> Result<Vec<Collection>, StateError> {
+    let (mut state, base) = store.load()?;
+    state.allow_deletions_once = true;
+    store.save(&state, &base)?;
+    Ok(state.blocked)
+}
+
+/// For the anonymous `GET /v1/config` that precedes any login.
+pub struct Anonymous;
+
+impl TokenSource for Anonymous {
+    async fn token(&self) -> Result<String, SyncError> {
+        Err(SyncError::Unauthorized)
+    }
+    async fn refresh(&self) -> Result<String, SyncError> {
+        Err(SyncError::Unauthorized)
+    }
+}
+
+pub fn collection_name(c: Collection) -> String {
+    serde_json::to_value(c)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn held_line(c: &Change) -> String {
+    let key = &c.key;
+    let id = key
+        .parent
+        .as_ref()
+        .map_or(key.id.clone(), |p| format!("{p}/{}", key.id));
+    format!("  - {id} ({})", collection_name(key.collection))
+}
+
+fn local_time(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms).map_or_else(
+        || "inconnue".into(),
+        |t| {
+            t.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        },
+    )
+}
+
+/// One line per tick: what moved, and the collections the guard holds back.
+pub fn format_report(phase: Phase, report: &Report) -> String {
+    let mut out = format!(
+        "Envoyés : {}, reçus : {}, écartés : {}.",
+        report.pushed, report.pulled, report.held
+    );
+    if report.applied {
+        out.push_str(" Écrits dans FreeTube.");
+    } else if phase == Phase::Running && report.pulled > 0 {
+        out.push_str(" FreeTube est ouvert : écriture à sa fermeture.");
+    }
+    if !report.blocked.is_empty() {
+        let names: Vec<_> = report.blocked.iter().map(|c| collection_name(*c)).collect();
+        out.push_str(&format!(
+            " Suppressions bloquées ({}) : lancez `ftsync confirm-deletions` pour autoriser.",
+            names.join(", ")
+        ));
+    }
+    out
+}
+
+/// What `ftsync status` prints. Keys and collections only, never a document's content.
+pub fn format_status(config: &Config, state: &State) -> String {
+    let mut out = vec![
+        format!(
+            "Serveur : {}",
+            config.server_url.as_deref().unwrap_or("non configuré")
+        ),
+        format!("Appareil : {}", state.device_id),
+        format!(
+            "Dernière synchro : {}",
+            state
+                .last_sync_ms
+                .map_or_else(|| "jamais".into(), local_time)
+        ),
+        format!("À écrire dans FreeTube : {}", state.pending.len()),
+        format!("À envoyer au serveur : {}", state.outbox.len()),
+        format!("Changements écartés : {}", state.held.len()),
+    ];
+    out.extend(state.held.iter().map(held_line));
+    if !state.blocked.is_empty() {
+        out.push("Suppressions massives bloquées :".into());
+        out.extend(
+            state
+                .blocked
+                .iter()
+                .map(|c| format!("  - {}", collection_name(*c))),
+        );
+        out.push("Lancez `ftsync confirm-deletions` pour autoriser.".into());
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ftsync_core::model::EntryKey;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn change(parent: Option<&str>, id: &str, collection: Collection) -> Change {
+        Change {
+            id: Uuid::new_v4(),
+            key: EntryKey {
+                collection,
+                parent: parent.map(str::to_owned),
+                id: id.into(),
+            },
+            doc: Some(json!({"title": "SECRET TITLE", "name": "SECRET NAME"})),
+            changed_at: 1,
+            device_id: Uuid::new_v4(),
+        }
+    }
+
+    fn state() -> (tempfile::TempDir, Store, State) {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store {
+            dir: t.path().into(),
+        };
+        let (state, _) = store.load().unwrap();
+        (t, store, state)
+    }
+
+    #[test]
+    fn status_never_prints_doc_content() {
+        let (_t, _s, mut st) = state();
+        let c = change(None, "vid1", Collection::History);
+        st.pending.insert(c.key.clone(), c);
+        let c = change(None, "vid2", Collection::History);
+        st.outbox.insert(c.key.clone(), c);
+        st.held
+            .push(change(Some("pl"), "vid3", Collection::PlaylistItems));
+        st.blocked.push(Collection::Playlists);
+        st.last_sync_ms = Some(1_764_331_200_000); // 2025-11-28 12:00 UTC
+        let config = Config {
+            server_url: Some("https://sync.example".into()),
+            ..Config::default()
+        };
+        let text = format_status(&config, &st);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("Serveur : https://sync.example"), "{text}");
+        assert!(text.contains(&st.device_id.to_string()), "{text}");
+        assert!(text.contains("Dernière synchro : 2025-11-"), "{text}");
+        assert!(text.contains("À écrire dans FreeTube : 1"), "{text}");
+        assert!(text.contains("À envoyer au serveur : 1"), "{text}");
+        assert!(text.contains("Changements écartés : 1"), "{text}");
+        assert!(text.contains("  - pl/vid3 (playlist_items)"), "{text}");
+        assert!(text.contains("  - playlists"), "{text}");
+        assert!(text.contains("`ftsync confirm-deletions`"), "{text}");
+    }
+
+    #[test]
+    fn status_of_a_fresh_install() {
+        let (_t, _s, st) = state();
+        let text = format_status(&Config::default(), &st);
+        assert!(text.contains("Serveur : non configuré"), "{text}");
+        assert!(text.contains("Dernière synchro : jamais"), "{text}");
+        assert!(!text.contains("confirm-deletions"), "{text}");
+        assert!(!text.contains("  - "), "{text}");
+        assert_eq!(local_time(i64::MAX), "inconnue");
+        assert_eq!(
+            held_line(&change(None, "v", Collection::History)),
+            "  - v (history)"
+        );
+    }
+
+    #[test]
+    fn confirm_deletions_sets_the_flag_and_names_the_collections() {
+        let (_t, store, mut st) = state();
+        st.blocked.push(Collection::Playlists);
+        store.save(&st, &Default::default()).unwrap();
+        assert_eq!(confirm_deletions(&store).unwrap(), [Collection::Playlists]);
+        let (after, _) = store.load().unwrap();
+        assert!(after.allow_deletions_once);
+        assert_eq!(after.blocked, [Collection::Playlists]);
+    }
+
+    #[test]
+    fn data_dir_is_configured_else_first_existing_candidate() {
+        let t = tempfile::tempdir().unwrap();
+        let missing = t.path().join("missing");
+        let there = t.path().join("there");
+        let also = t.path().join("also");
+        std::fs::create_dir(&there).unwrap();
+        std::fs::create_dir(&also).unwrap();
+        let cands = [missing.clone(), there.clone(), also];
+        let none = Config::default();
+        assert_eq!(resolve_data_dir(&none, &cands).unwrap(), there);
+        let set = Config {
+            data_dir: Some("/x".into()),
+            ..Config::default()
+        };
+        assert_eq!(resolve_data_dir(&set, &cands).unwrap(), Path::new("/x"));
+        let e = resolve_data_dir(&none, &[missing.clone(), t.path().join("m2")]).unwrap_err();
+        assert!(
+            e.0.contains("missing") && e.0.contains(", ") && e.0.contains("m2"),
+            "{}",
+            e.0
+        );
+        assert!(resolve_data_dir(&none, &[]).is_err());
+    }
+
+    #[test]
+    fn save_server_url_keeps_other_keys_and_validates() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("sub/config.toml");
+        save_server_url(&path, "https://a.example").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().server_url.as_deref(),
+            Some("https://a.example")
+        );
+        std::fs::write(&path, "# note\npoll_secs = 7\n").unwrap();
+        save_server_url(&path, "https://b.example").unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(
+            (c.poll_secs, c.server_url.as_deref()),
+            (7, Some("https://b.example"))
+        );
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(matches!(
+            save_server_url(&path, "http://evil.example"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::write(&path, "not = [toml").unwrap();
+        assert!(matches!(
+            save_server_url(&path, "https://a.example"),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            save_server_url(t.path(), "https://a.example"),
+            Err(ConfigError::Io { .. })
+        ));
+        // parent is a file: cannot create the directory
+        assert!(matches!(
+            save_server_url(&path.join("x/config.toml"), "https://a.example"),
+            Err(ConfigError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn report_line() {
+        let r = Report {
+            pushed: 2,
+            pulled: 3,
+            held: 1,
+            ..Report::default()
+        };
+        assert_eq!(
+            format_report(Phase::Closed, &r),
+            "Envoyés : 2, reçus : 3, écartés : 1."
+        );
+        assert!(
+            format_report(
+                Phase::Closed,
+                &Report {
+                    applied: true,
+                    ..r_clone(&r)
+                }
+            )
+            .ends_with("Écrits dans FreeTube.")
+        );
+        assert!(format_report(Phase::Running, &r).contains("à sa fermeture"));
+        let quiet = Report::default();
+        assert!(!format_report(Phase::Running, &quiet).contains("fermeture"));
+        let blocked = Report {
+            blocked: vec![Collection::Playlists, Collection::History],
+            ..quiet
+        };
+        let text = format_report(Phase::Closed, &blocked);
+        assert!(
+            text.contains("(playlists, history)") && text.contains("confirm-deletions"),
+            "{text}"
+        );
+    }
+
+    fn r_clone(r: &Report) -> Report {
+        Report {
+            pushed: r.pushed,
+            pulled: r.pulled,
+            held: r.held,
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn check_url_applies_the_config_rules() {
+        assert!(check_url("https://a.example").is_ok());
+        assert!(check_url("http://127.0.0.1:8080").is_ok());
+        assert!(matches!(
+            check_url("http://a.example"),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anonymous_has_no_token() {
+        assert!(matches!(
+            Anonymous.token().await,
+            Err(SyncError::Unauthorized)
+        ));
+        assert!(matches!(
+            Anonymous.refresh().await,
+            Err(SyncError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn the_clock_is_now() {
+        assert!(now_ms() > 1_764_000_000_000);
+        assert!(now_ms() < 4_000_000_000_000);
+    }
+}

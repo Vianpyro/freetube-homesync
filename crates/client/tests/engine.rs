@@ -181,6 +181,7 @@ async fn local_edit_is_pushed_and_base_advances() {
     assert_eq!(*e.server.pulls.lock().unwrap(), [(0, MAX_PULL_LIMIT)]);
     let (state, base) = e.store.load().unwrap();
     assert!(state.first_sync_done && state.pending.is_empty());
+    assert_eq!(state.last_sync_ms, Some(t1()));
     assert_eq!(
         (state.cursor, state.epoch, base.len()),
         (SEEDED as i64, Some(E1), SEEDED)

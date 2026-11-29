@@ -1,8 +1,11 @@
+pub mod app;
 pub mod auth;
 pub mod batch;
 pub mod config;
 pub mod datadir;
 pub mod engine;
+pub mod lock;
 pub mod probe;
 pub mod server;
 pub mod state;
+pub mod sync;

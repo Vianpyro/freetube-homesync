@@ -154,6 +154,7 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         self.pull_all(&info, &base, &mut state, &mut report).await?;
         state.epoch = Some(info.epoch);
         state.first_sync_done = true;
+        state.last_sync_ms = Some((self.clock)());
         self.store.save(&state, &base)?;
         Ok(report)
     }

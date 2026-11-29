@@ -3,6 +3,10 @@ name = "ftsync-client"
 version = "0.1.0"
 edition.workspace = true
 
+[[bin]]
+name = "ftsync"
+path = "src/main.rs"
+
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
@@ -14,11 +18,17 @@ url.workspace = true
 reqwest.workspace = true
 sysinfo.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "signal"] }
 sha2.workspace = true
 base64.workspace = true
 rand.workspace = true
 keyring.workspace = true
+clap.workspace = true
+fs4.workspace = true
+webbrowser.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 ftsync-core = { path = "../core" }
 
 [dev-dependencies]

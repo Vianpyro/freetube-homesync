@@ -30,6 +30,9 @@ pub struct State {
     /// Collections flagged by the mass-deletion guard.
     pub blocked: Vec<Collection>,
     pub allow_deletions_once: bool,
+    /// Milliseconds since the Unix epoch of the last successful `observe`.
+    #[serde(default)]
+    pub last_sync_ms: Option<i64>,
 }
 
 impl State {
@@ -45,6 +48,7 @@ impl State {
             held: Vec::new(),
             blocked: Vec::new(),
             allow_deletions_once: false,
+            last_sync_ms: None,
         }
     }
 }
