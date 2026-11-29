@@ -224,15 +224,15 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
 ```
 `apply` : refuse si `probe.running()` ; fait d'abord un `observe` complet ; si `pending` est vide → fin. Sinon `entries = base ⊕ pending` (`apply_pulled` dans l'ordre des clés), en ignorant les tombstones visant une playlist `protected: true` ; `rebuild` chaque `FileKind` contre le fichier relu ; re-vérifier `probe.running()` → `write_all` → re-vérifier `probe.running()`. Si FreeTube tourne à l'une des vérifications → ne rien sauvegarder (`pending` et base intacts, `Report.applied = false`). Sinon `base = extract_all(rebuilt)`, `pending` vidé, `save`.
 
-- [ ] **Step 1: Tests** :
+- [x] **Step 1: Tests** :
   - `pending_is_written_and_cleared`
   - `freetube_started_during_write_keeps_pending` (sonde qui passe à `true` après l'écriture — Review Focus 1)
   - `refuses_while_running`
   - `protected_playlist_survives_a_tombstone`
   - `pull_failure_midway_persists_nothing` (2e page en erreur → curseur et pending sur disque inchangés — Review Focus 4)
   - `two_devices_converge_through_apply` (deux moteurs, un `StoreServer`, fichiers réels en `tempfile`)
-- [ ] **Step 2–4:** RED → GREEN, portes.
-- [ ] **Step 5:** `git commit -m "feat(client): apply pending changes when FreeTube is closed"`
+- [x] **Step 2–4:** RED → GREEN, portes.
+- [x] **Step 5:** `git commit -m "feat(client): apply pending changes when FreeTube is closed"`
 
 ---
 
