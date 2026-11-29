@@ -877,7 +877,7 @@ async fn protected_playlist_survives_a_tombstone() {
 }
 
 #[tokio::test]
-async fn pull_failure_midway_persists_nothing() {
+async fn pull_failure_midway_persists_nothing_it_pulled() {
     let (_t, mut e) = synced().await;
     let earlier = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2());
     e.server.remote(std::slice::from_ref(&earlier));
@@ -896,12 +896,14 @@ async fn pull_failure_midway_persists_nothing() {
     let err = e.apply(&closed()).await.unwrap_err();
     assert!(matches!(err, EngineError::Sync(SyncError::Unreachable(_))));
 
-    // Only the detection checkpoint is on disk: the edit queued, the base at the files read.
+    // Nothing of the failed pull is on disk: the detection checkpoint (the edit queued, the
+    // base at the files read), then the write of what was already pending.
     let (after, base) = e.store.load().unwrap();
     assert_eq!(
         after,
         State {
             outbox: after.outbox.clone(),
+            pending: Default::default(),
             ..before
         }
     );
@@ -921,15 +923,49 @@ async fn pull_failure_midway_persists_nothing() {
     );
     let mut want = base_before;
     want.insert(hkey("vid3"), history("vid3", 300));
+    want.insert(hkey("vid1"), history("vid1", 999));
     assert_eq!(base, want);
-    assert_eq!(after.pending.values().collect::<Vec<_>>(), [&earlier]);
     let mut edited = files;
-    edited
-        .get_mut(&FileKind::History)
-        .unwrap()
-        .docs
-        .insert("h-vid3".into(), history("vid3", 300));
-    assert_eq!(*e.data.files.lock().unwrap(), edited, "nothing written");
+    let docs = &mut edited.get_mut(&FileKind::History).unwrap().docs;
+    docs.insert("h-vid3".into(), history("vid3", 300));
+    docs.insert("h-vid1".into(), history("vid1", 999));
+    edited.entry(FileKind::SearchHistory).or_default(); // the rebuild writes every file
+    assert_eq!(
+        *e.data.files.lock().unwrap(),
+        edited,
+        "only the earlier pending is written"
+    );
+}
+
+#[tokio::test]
+async fn server_down_still_writes_what_was_pending() {
+    let (_t, e) = synced().await;
+    let theirs = from_other_device(hkey("vid1"), Some(history("vid1", 999)), t2());
+    e.server.remote(std::slice::from_ref(&theirs));
+    e.observe().await.unwrap();
+
+    e.server.down.store(true, Ordering::SeqCst);
+    let err = e.apply(&closed()).await.unwrap_err();
+    assert!(matches!(err, EngineError::Sync(SyncError::Unreachable(_))));
+    assert_eq!(history_doc(&e, "h-vid1"), Some(history("vid1", 999)));
+    let (state, base) = e.store.load().unwrap();
+    assert!(state.pending.is_empty());
+    assert_eq!(base[&hkey("vid1")], history("vid1", 999));
+
+    // Other failures still write nothing.
+    e.server.down.store(false, Ordering::SeqCst);
+    e.server.remote(&[from_other_device(
+        hkey("vid2"),
+        Some(history("vid2", 999)),
+        t3(),
+    )]);
+    e.observe().await.unwrap();
+    e.data.corrupt.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        e.apply(&closed()).await,
+        Err(EngineError::Data(_))
+    ));
+    assert_eq!(e.store.load().unwrap().0.pending.len(), 1);
 }
 
 #[tokio::test]

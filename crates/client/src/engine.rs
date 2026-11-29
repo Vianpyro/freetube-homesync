@@ -88,21 +88,37 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
     /// A full `observe`, then `pending` written into FreeTube's files. FreeTube seen running
     /// just before or just after the write commits nothing: base and `pending` stay, the next
     /// apply writes again, and `absorb` spares the next observe from re-pushing kept files.
+    ///
+    /// A network failure after the detection checkpoint still writes the `pending` already
+    /// saved (an offline device catches up on what it had pulled), then returns that error.
     pub async fn apply(&self, probe: &impl FreeTubeProbe) -> Result<Report, EngineError> {
         if probe.running() {
             return Err(EngineError::FreeTubeRunning);
         }
-        let mut report = self.observe().await?;
+        let (mut report, failure) = match self.observe().await {
+            Ok(report) => (report, None),
+            Err(EngineError::Sync(e)) => (Report::default(), Some(e)),
+            Err(e) => return Err(e),
+        };
+        report.applied = self.write_pending(probe)?;
+        match failure {
+            Some(e) => Err(e.into()),
+            None => Ok(report),
+        }
+    }
+
+    /// `pending` as saved, written if anything applies; returns whether a write was committed.
+    fn write_pending(&self, probe: &impl FreeTubeProbe) -> Result<bool, EngineError> {
         let (mut state, base) = self.store.load()?;
         // A file holding a blocked collection is left alone: writing it would undo deletions
         // awaiting confirmation.
         let skipped = held_back(&state.blocked);
         let before = state.pending.len();
         let changes = applicable(&mut state.pending, &state.outbox, &base, &skipped);
-        if !changes.is_empty() || state.pending.len() < before {
-            report.applied = self.write(probe, &mut state, &base, &changes, &skipped)?;
+        if changes.is_empty() && state.pending.len() == before {
+            return Ok(false);
         }
-        Ok(report)
+        self.write(probe, &mut state, &base, &changes, &skipped)
     }
 
     /// Rebuilds the files from the base plus `changes`, against the files as they are now;
