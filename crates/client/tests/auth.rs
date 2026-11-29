@@ -36,6 +36,8 @@ const SUCCESS_PAGE: &str = "Connecté, vous pouvez fermer cet onglet.";
 struct Mem {
     slots: Arc<Mutex<HashMap<Slot, String>>>,
     broken: Arc<AtomicBool>,
+    /// Writes to `Slot::Access` fail, like a token too large for the Windows Credential Manager.
+    refuse_access: Arc<AtomicBool>,
 }
 
 impl Mem {
@@ -64,6 +66,9 @@ impl SecretStore for Mem {
         Ok(self.slot(slot))
     }
     fn set(&self, slot: Slot, v: &str) -> Result<(), AuthError> {
+        if slot == Slot::Access && self.refuse_access.load(Ordering::SeqCst) {
+            return Err(AuthError::Store("too large".into()));
+        }
         self.slots.lock().unwrap().insert(slot, v.into());
         Ok(())
     }
@@ -1007,4 +1012,28 @@ async fn a_process_adopts_the_access_token_another_one_renewed() {
     store.clear(Slot::Access).unwrap();
     assert_eq!(b.token().await.unwrap(), "at-1");
     assert_eq!(idp.grants().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_access_token_write_is_not_fatal() {
+    let (idp, info) = idp().await;
+    let store = Mem::default();
+    store.refuse_access.store(true, Ordering::SeqCst);
+    let tokens = OidcTokens::login(&info, store.clone(), 0, browser(&Page::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.value().as_deref(),
+        Some("rt-1"),
+        "refresh token stored"
+    );
+    assert_eq!(store.slot(Slot::Access), None);
+    assert_eq!(tokens.token().await.unwrap(), "at-1", "kept in memory");
+
+    let (tokens, store) = resumed(&idp, &info).await;
+    store.refuse_access.store(true, Ordering::SeqCst);
+    assert_eq!(tokens.token().await.unwrap(), "at-2");
+    assert_eq!(tokens.token().await.unwrap(), "at-2");
+    assert_eq!(store.value().as_deref(), Some("rt-2"));
+    assert_eq!(idp.grants(), vec!["authorization_code", "refresh_token"]);
 }

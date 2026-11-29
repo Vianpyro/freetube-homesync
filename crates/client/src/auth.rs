@@ -516,7 +516,9 @@ impl<S: SecretStore> OidcTokens<S> {
         resp.json().await.map_err(|_| AuthError::Protocol)
     }
 
-    /// Stores a rotated refresh token and the new access token, and returns the latter.
+    /// Stores a rotated refresh token and the new access token, and returns the latter. Only
+    /// the refresh token must be stored; a refused access token (too large for the Windows
+    /// Credential Manager, say) stays in memory and costs the next process a refresh.
     fn keep(&self, resp: TokenResponse) -> Result<Access, AuthError> {
         if let Some(rotated) = &resp.refresh_token {
             self.store.set(Slot::Refresh, rotated)?;
@@ -530,7 +532,9 @@ impl<S: SecretStore> OidcTokens<S> {
             exp: unix_now() + lifetime,
         };
         let json = serde_json::to_string(&access).map_err(|_| AuthError::Protocol)?;
-        self.store.set(Slot::Access, &json)?;
+        if let Err(e) = self.store.set(Slot::Access, &json) {
+            tracing::warn!("access token kept in memory only: {e}");
+        }
         Ok(access)
     }
 
