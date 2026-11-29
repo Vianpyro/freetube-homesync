@@ -267,15 +267,16 @@ fn without_id(doc: &Option<Value>) -> Option<Value> {
 
 /// Drops the deletions of mass-deleted collections (unless confirmed once) and returns those
 /// collections. A blocked collection stays blocked while it still loses entries, even once new
-/// entries (a reinstall filling up again) dilute the ratio.
+/// entries (a reinstall filling up again) dilute the ratio. A file's collections are held
+/// together: a parent deleted while its children are held would drop them everywhere.
 fn guard(base: &Entries, mut d: Diff, state: &State) -> (Diff, Vec<Collection>) {
     if state.allow_deletions_once {
         return (d, Vec::new());
     }
     let mut flagged = mass_deletions(base, &d, GUARD_MIN_ENTRIES, GUARD_MAX_RATIO);
     flagged.extend(state.blocked.iter().filter(|c| deletes_in(&d, **c)));
-    flagged.sort();
-    flagged.dedup();
+    // in collection order, each once: files list their collections in that order
+    let flagged = held_back(&flagged);
     d.retain(|(k, doc)| doc.is_some() || !flagged.contains(&k.collection));
     (d, flagged)
 }

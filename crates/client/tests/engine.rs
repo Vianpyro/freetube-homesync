@@ -432,6 +432,65 @@ async fn confirm_once_lets_them_through() {
     assert_eq!(e.server.latest(&gone).unwrap().doc, None);
 }
 
+fn favorites(videos: &[&str]) -> Value {
+    let mut fav = playlist("favorites", "Favorites", videos);
+    fav["protected"] = json!(true);
+    fav
+}
+
+fn kids() -> Value {
+    let mut kids = profile();
+    kids["_id"] = json!("kids");
+    kids["name"] = json!("Kids");
+    kids
+}
+
+#[tokio::test]
+async fn reinstall_keeping_only_the_recreated_entries_is_blocked() {
+    let (_t, e) = seeded();
+    e.data.put(FileKind::Playlists, favorites(&["vid1"]));
+    e.data.put(FileKind::Profiles, kids());
+    e.observe().await.unwrap();
+    let before = e.server.pushed().len();
+
+    // A fresh FreeTube: an empty favorites playlist and an `allChannels` without subscriptions.
+    e.data.clear(FileKind::Playlists);
+    e.data.clear(FileKind::Profiles);
+    e.data.put(FileKind::Playlists, favorites(&[]));
+    let mut all = profile();
+    all["subscriptions"] = json!([]);
+    e.data.put(FileKind::Profiles, all);
+    let r = e.observe().await.unwrap();
+    let held = [
+        Collection::Playlists,
+        Collection::PlaylistItems,
+        Collection::Profiles,
+        Collection::Subscriptions,
+    ];
+    assert_eq!(r.blocked, held);
+    assert_eq!(pushed_since(&e, before), [], "nothing pushed");
+    assert_eq!(e.store.load().unwrap().0.blocked, held);
+}
+
+#[tokio::test]
+async fn a_parent_is_held_with_its_mass_deleted_children() {
+    let (_t, e) = synced().await;
+    // One playlist of two gone, but every item gone: the items are flagged, so is the playlist.
+    e.data.clear(FileKind::Playlists);
+    e.data
+        .put(FileKind::Playlists, playlist("pl-later", "Plus tard", &[]));
+    let r = e.observe().await.unwrap();
+    assert_eq!(
+        r.blocked,
+        [Collection::Playlists, Collection::PlaylistItems]
+    );
+    assert_eq!(
+        pushed_since(&e, SEEDED),
+        [],
+        "the playlist's tombstone is held"
+    );
+}
+
 #[tokio::test]
 async fn corrupt_file_pushes_nothing() {
     let (_t, e) = synced().await;
