@@ -253,9 +253,9 @@ impl<S: SecretStore> TokenSource for OidcTokens<S> { … }
 ```
 `login` : découverte `{issuer sans / final}/.well-known/openid-configuration` ; écoute `127.0.0.1:0` ; `redirect_uri = http://127.0.0.1:<port>/callback` ; PKCE S256 (verifier 64 octets aléatoires base64url), `state` aléatoire vérifié ; scopes `openid offline_access` ; ouvre le navigateur via `open` (en vrai : `webbrowser::open`) ; échange du code ; refresh token → `store.set`. Expiration de l'attente : 5 min. Page de retour : « Connecté, vous pouvez fermer cet onglet. » sans aucun jeton. Rafraîchissement : un refresh token rotatif reçu remplace l'ancien dans le store.
 
-- [ ] **Step 1: Tests (`tests/auth.rs`, mini-IdP axum : discovery, authorize qui redirige avec un code, token)** : `login_full_flow_stores_refresh_token`, `state_mismatch_is_rejected`, `pkce_verifier_matches_challenge` (l'IdP de test vérifie S256), `refresh_rotates_stored_token`, `issuer_with_trailing_slash_discovers`, `timeout_when_browser_never_returns` (temps en pause).
-- [ ] **Step 2–4:** RED → GREEN, portes (`KeyringStore` exclu des tests : mince, documenté).
-- [ ] **Step 5:** `git commit -m "feat(client): OIDC loopback login with PKCE and keyring refresh token"`
+- [x] **Step 1: Tests (`tests/auth.rs`, mini-IdP axum : discovery, authorize qui redirige avec un code, token)** : `login_full_flow_stores_refresh_token`, `state_mismatch_is_rejected`, `pkce_verifier_matches_challenge` (l'IdP de test vérifie S256), `refresh_rotates_stored_token`, `issuer_with_trailing_slash_discovers`, `timeout_when_browser_never_returns` (temps en pause).
+- [x] **Step 2–4:** RED → GREEN, portes (`KeyringStore` exclu des tests : mince, documenté).
+- [x] **Step 5:** `git commit -m "feat(client): OIDC loopback login with PKCE and keyring refresh token"`
 
 ---
 
