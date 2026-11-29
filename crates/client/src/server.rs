@@ -65,11 +65,7 @@ impl<T: TokenSource> HttpServer<T> {
     /// # Errors
     /// `Unreachable` when the HTTP client cannot be built (TLS backend failure).
     pub fn new(base_url: &str, tokens: T) -> Result<Self, SyncError> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .redirect(Policy::limited(3))
-            .build()
+        let http = http_client(Duration::from_secs(60))
             .map_err(|_| SyncError::Unreachable("cannot build HTTP client".into()))?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
@@ -89,6 +85,15 @@ impl<T: TokenSource> HttpServer<T> {
             other => other,
         }
     }
+}
+
+/// The client every outgoing request uses: 5 s to connect, at most 3 redirects.
+pub(crate) fn http_client(timeout: Duration) -> reqwest::Result<Client> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .redirect(Policy::limited(3))
+        .build()
 }
 
 async fn send<R: DeserializeOwned>(req: RequestBuilder) -> Result<R, SyncError> {
