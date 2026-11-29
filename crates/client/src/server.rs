@@ -87,12 +87,14 @@ impl<T: TokenSource> HttpServer<T> {
     }
 }
 
-/// The client every outgoing request uses: 5 s to connect, at most 3 redirects.
+/// The client every outgoing request uses: 5 s to connect, and no redirects. A followed 307/308
+/// would resend the body (changes, an authorization code, a refresh token) and the bearer to
+/// wherever `Location` points, http or another host; a 3xx is returned as an error instead.
 pub(crate) fn http_client(timeout: Duration) -> reqwest::Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(timeout)
-        .redirect(Policy::limited(3))
+        .redirect(Policy::none())
         .build()
 }
 

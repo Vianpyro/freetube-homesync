@@ -76,9 +76,14 @@ impl From<AuthError> for SyncError {
     fn from(e: AuthError) -> Self {
         match e {
             AuthError::Unreachable(m) => Self::Unreachable(m),
-            AuthError::Rejected(code @ 500..) => Self::Server(code),
+            // a locked keychain is transient: retry later rather than ask for a new login
+            AuthError::Store(m) => Self::Unreachable(format!("secret store: {m}")),
+            // OAuth errors (invalid_grant, invalid_client) are 400 or 401: log in again
+            AuthError::Rejected(400 | 401) => Self::Unauthorized,
+            // redirects, rate limits, timeouts, outages: the provider, not the login, is at fault
+            AuthError::Rejected(code) => Self::Server(code),
             AuthError::Protocol => Self::Protocol,
-            // invalid_grant and friends, or no stored token: the user must log in again
+            // no stored token
             _ => Self::Unauthorized,
         }
     }
@@ -86,7 +91,11 @@ impl From<AuthError> for SyncError {
 
 /// Where the refresh token lives between runs.
 pub trait SecretStore: Send + Sync {
-    fn get(&self) -> Option<String>;
+    /// `Ok(None)` only when nothing is stored.
+    ///
+    /// # Errors
+    /// `Store` when the backing store cannot be read (e.g. a locked keychain).
+    fn get(&self) -> Result<Option<String>, AuthError>;
     /// # Errors
     /// `Store` when the backing store refuses the write.
     fn set(&self, v: &str) -> Result<(), AuthError>;
@@ -114,21 +123,23 @@ fn store_error(e: keyring::Error) -> AuthError {
 }
 
 impl SecretStore for KeyringStore {
-    fn get(&self) -> Option<String> {
-        self.entry().ok()?.get_password().ok()
+    fn get(&self) -> Result<Option<String>, AuthError> {
+        absent_ok(self.entry()?.get_password())
     }
     fn set(&self, v: &str) -> Result<(), AuthError> {
         self.entry()?.set_password(v).map_err(store_error)
     }
     fn clear(&self) -> Result<(), AuthError> {
-        deleted(self.entry()?.delete_credential())
+        absent_ok(self.entry()?.delete_credential()).map(drop)
     }
 }
 
-/// Clearing an absent entry is a success: `clear` is idempotent.
-fn deleted(r: keyring::Result<()>) -> Result<(), AuthError> {
+/// A missing entry is `None`, not an error: nothing stored reads as logged out and clearing
+/// twice succeeds. Any other keychain failure stays an error.
+fn absent_ok<T>(r: keyring::Result<T>) -> Result<Option<T>, AuthError> {
     match r {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(v) => Ok(Some(v)),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(store_error(e)),
     }
 }
@@ -286,7 +297,8 @@ struct TokenResponse {
 
 struct Access {
     token: String,
-    /// Once this instant has passed, fewer than `MARGIN` remain.
+    /// Once this instant has passed, fewer than `MARGIN` remain (already past when the
+    /// lifetime itself is under `MARGIN`).
     refresh_at: Instant,
 }
 
@@ -347,7 +359,7 @@ impl<S: SecretStore> OidcTokens<S> {
     /// # Errors
     /// `NotLoggedIn` when nothing is stored, else discovery errors.
     pub async fn resume(info: &ServerInfo, store: S) -> Result<Self, AuthError> {
-        if store.get().is_none() {
+        if store.get()?.is_none() {
             return Err(AuthError::NotLoggedIn);
         }
         Ok(Self::connect(info, store).await?.0)
@@ -390,14 +402,18 @@ impl<S: SecretStore> OidcTokens<S> {
             .expires_in
             .unwrap_or(DEFAULT_LIFETIME)
             .min(MAX_LIFETIME);
+        let now = Instant::now();
         Ok(Access {
             token: resp.access_token,
-            refresh_at: Instant::now() + Duration::from_secs(lifetime).saturating_sub(MARGIN),
+            // `None` only within MARGIN of the clock's origin; due now is the safe side
+            refresh_at: (now + Duration::from_secs(lifetime))
+                .checked_sub(MARGIN)
+                .unwrap_or(now),
         })
     }
 
     async fn renew(&self, cached: &mut Option<Access>) -> Result<String, SyncError> {
-        let refresh = self.store.get().ok_or(AuthError::NotLoggedIn)?;
+        let refresh = self.store.get()?.ok_or(AuthError::NotLoggedIn)?;
         let resp = self
             .exchange(&[
                 ("grant_type", "refresh_token"),
@@ -434,10 +450,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clearing_a_missing_entry_succeeds() {
-        assert!(deleted(Ok(())).is_ok());
-        assert!(deleted(Err(keyring::Error::NoEntry)).is_ok());
+    fn only_a_missing_entry_reads_as_absent() {
+        assert!(matches!(absent_ok(Ok(7)), Ok(Some(7))));
+        assert!(matches!(
+            absent_ok::<()>(Err(keyring::Error::NoEntry)),
+            Ok(None)
+        ));
         let failure = keyring::Error::Invalid("user".into(), "empty".into());
-        assert!(matches!(deleted(Err(failure)), Err(AuthError::Store(_))));
+        assert!(matches!(
+            absent_ok::<()>(Err(failure)),
+            Err(AuthError::Store(_))
+        ));
     }
 }

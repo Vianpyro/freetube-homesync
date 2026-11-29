@@ -117,6 +117,30 @@ async fn refresh_error_is_returned_as_is() {
 }
 
 #[tokio::test]
+async fn redirect_is_not_followed() {
+    let elsewhere = Stub::default();
+    let target = format!("{}/stolen", elsewhere.serve().await);
+    let app = axum::Router::new().fallback(async move || {
+        (
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            [("location", target)],
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = HttpServer::new(&url, Tokens::default()).unwrap();
+    assert!(matches!(
+        server.push(&[change()]).await,
+        Err(SyncError::Server(307))
+    ));
+    assert!(
+        elsewhere.requests("/stolen").is_empty(),
+        "body and bearer resent"
+    );
+}
+
+#[tokio::test]
 async fn statuses_map_to_variants() {
     let (stub, server) = setup().await;
     for (status, expect) in [

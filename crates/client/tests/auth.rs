@@ -1,13 +1,16 @@
 //! OIDC login against a mini identity provider on 127.0.0.1; the "browser" is a reqwest GET.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use axum::{
     Form, Json, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{StatusCode, header::LOCATION},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -25,28 +28,37 @@ use url::Url;
 const CLIENT_ID: &str = "ftsync";
 const SUCCESS_PAGE: &str = "Connecté, vous pouvez fermer cet onglet.";
 
+/// In-memory secret store; `broken` makes reads fail like a locked keychain.
 #[derive(Clone, Default)]
-struct Mem(Arc<Mutex<Option<String>>>);
+struct Mem {
+    secret: Arc<Mutex<Option<String>>>,
+    broken: Arc<AtomicBool>,
+}
 
 impl Mem {
     fn with(v: &str) -> Self {
-        Self(Arc::new(Mutex::new(Some(v.into()))))
+        let m = Self::default();
+        *m.secret.lock().unwrap() = Some(v.into());
+        m
     }
     fn value(&self) -> Option<String> {
-        self.0.lock().unwrap().clone()
+        self.secret.lock().unwrap().clone()
     }
 }
 
 impl SecretStore for Mem {
-    fn get(&self) -> Option<String> {
-        self.value()
+    fn get(&self) -> Result<Option<String>, AuthError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(AuthError::Store("locked".into()));
+        }
+        Ok(self.value())
     }
     fn set(&self, v: &str) -> Result<(), AuthError> {
-        *self.0.lock().unwrap() = Some(v.into());
+        *self.secret.lock().unwrap() = Some(v.into());
         Ok(())
     }
     fn clear(&self) -> Result<(), AuthError> {
-        *self.0.lock().unwrap() = None;
+        *self.secret.lock().unwrap() = None;
         Ok(())
     }
 }
@@ -62,6 +74,10 @@ struct Knobs {
     no_refresh: bool,
     expires_in: Option<u64>,
     token_status: Option<u16>,
+    /// Discovery answers 302 to this URL.
+    discovery_redirect: Option<String>,
+    /// The token endpoint answers 307 (method and body kept) to this URL.
+    token_redirect: Option<String>,
 }
 
 #[derive(Default)]
@@ -95,14 +111,18 @@ fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-async fn discovery(State(idp): State<Arc<Idp>>) -> Json<serde_json::Value> {
+async fn discovery(State(idp): State<Arc<Idp>>) -> Response {
     let base = idp.base.lock().unwrap().clone();
     let k = idp.knobs.lock().unwrap();
+    if let Some(to) = &k.discovery_redirect {
+        return (StatusCode::FOUND, [(LOCATION, to.clone())]).into_response();
+    }
     Json(json!({
         "issuer": k.issuer.clone().unwrap_or_else(|| base.clone()),
         "authorization_endpoint": k.authorization_endpoint.clone().unwrap_or_else(|| format!("{base}/authorize")),
         "token_endpoint": k.token_endpoint.clone().unwrap_or_else(|| format!("{base}/token")),
     }))
+    .into_response()
 }
 
 async fn authorize(
@@ -157,6 +177,9 @@ fn code_ok(idp: &Idp, f: &HashMap<String, String>) -> bool {
 
 async fn token(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String>>) -> Response {
     idp.grants.lock().unwrap().push(f["grant_type"].clone());
+    if let Some(to) = &idp.knobs.lock().unwrap().token_redirect {
+        return (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, to.clone())]).into_response();
+    }
     if let Some(s) = idp.knobs.lock().unwrap().token_status {
         return (StatusCode::from_u16(s).unwrap(), "{}").into_response();
     }
@@ -203,6 +226,20 @@ async fn idp() -> (Arc<Idp>, ServerInfo) {
         serde_json::from_value(json!({"issuer": base, "client_id": CLIENT_ID, "api_version": 1}))
             .unwrap();
     (idp, info)
+}
+
+/// A listener that counts every request it receives; the URL points at it.
+async fn sink() -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().fallback(async move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        "{}"
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/stolen", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, hits)
 }
 
 type Page = Arc<Mutex<Option<JoinHandle<(u16, String)>>>>;
@@ -429,7 +466,7 @@ async fn token_is_cached_while_30_seconds_remain() {
 #[tokio::test]
 async fn token_close_to_expiry_is_refreshed() {
     let (idp, info) = idp().await;
-    idp.knob(|k| k.expires_in = Some(20));
+    idp.knob(|k| k.expires_in = Some(0));
     let (tokens, store) = resumed(&idp, &info).await;
     assert_eq!(tokens.token().await.unwrap(), "at-1");
     assert_eq!(tokens.token().await.unwrap(), "at-2");
@@ -469,11 +506,65 @@ async fn invalid_grant_maps_to_unauthorized() {
 }
 
 #[tokio::test]
-async fn token_endpoint_outage_maps_to_server_error() {
+async fn token_endpoint_statuses_map_to_sync_errors() {
     let (idp, info) = idp().await;
-    idp.knob(|k| k.token_status = Some(503));
+    let (tokens, store) = resumed(&idp, &info).await;
+    // only an OAuth error (400 invalid_grant, 401 invalid_client) asks for a new login
+    for (status, expect) in [
+        (400, "Unauthorized"),
+        (401, "Unauthorized"),
+        (408, "Server(408)"),
+        (429, "Server(429)"),
+        (503, "Server(503)"),
+    ] {
+        idp.knob(|k| k.token_status = Some(status));
+        let err = tokens.token().await.unwrap_err();
+        assert_eq!(format!("{err:?}"), expect, "status {status}");
+    }
+    assert_eq!(store.value().as_deref(), Some("rt-0"));
+}
+
+#[tokio::test]
+async fn token_endpoint_redirect_is_not_followed() {
+    let (idp, info) = idp().await;
+    let (stolen, hits) = sink().await;
+    idp.knob(|k| k.token_redirect = Some(stolen));
+    let err = OidcTokens::login(&info, Mem::default(), browser(&Page::default())).await;
+    assert!(matches!(err, Err(AuthError::Rejected(307))));
     let (tokens, _) = resumed(&idp, &info).await;
-    assert!(matches!(tokens.token().await, Err(SyncError::Server(503))));
+    assert!(matches!(tokens.token().await, Err(SyncError::Server(307))));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "code or refresh token resent"
+    );
+}
+
+#[tokio::test]
+async fn discovery_redirect_is_not_followed() {
+    let (idp, info) = idp().await;
+    let (stolen, hits) = sink().await;
+    idp.knob(|k| k.discovery_redirect = Some(stolen));
+    assert!(discovery_error(&idp, &info).await);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unreadable_store_is_not_logged_out() {
+    let (idp, info) = idp().await;
+    let store = Mem::with("rt-0");
+    store.broken.store(true, Ordering::SeqCst);
+    let err = OidcTokens::resume(&info, store.clone()).await;
+    assert!(matches!(err, Err(AuthError::Store(_))));
+    store.broken.store(false, Ordering::SeqCst);
+    let tokens = OidcTokens::resume(&info, store.clone()).await.unwrap();
+    store.broken.store(true, Ordering::SeqCst);
+    // a locked keychain is transient: retry later, do not force a new login
+    assert!(matches!(
+        tokens.token().await,
+        Err(SyncError::Unreachable(m)) if m.contains("secret store")
+    ));
+    assert!(idp.grants().is_empty());
 }
 
 #[tokio::test]
