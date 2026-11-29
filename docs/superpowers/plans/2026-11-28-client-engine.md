@@ -280,7 +280,7 @@ pub async fn tick<D, S, P>(engine: &Engine<D, S>, probe: &P, last: Option<Phase>
 
 **Files:** Create `tests/e2e.rs`; dev-dependency sur `ftsync-server` (routeur, `Verifier::with_jwks`).
 
-- [ ] **Step 1: Test** `two_clients_over_http_converge` : serveur réel (`ftsync_server::api::router`) sur `127.0.0.1:0`, jetons signés par une clé Ed25519 générée dans le test, deux `Engine<FsDataDir, HttpServer>` sur des dossiers `tempfile` remplis de fixtures réalistes, modifications concurrentes, cycles `observe`/`apply` alternés → `extract_all` identique sur les deux, `bounds` propre à chacun.
-- [ ] **Step 2:** `scripts/cargo.sh test --workspace` → PASS ; portes sur `crates/client`.
+- [x] **Step 1: Test** `two_clients_over_http_converge` : serveur réel (`ftsync_server::api::router`) sur `127.0.0.1:0`, jetons signés par une clé Ed25519 générée dans le test, deux `Engine<FsDataDir, HttpServer>` sur des dossiers `tempfile` remplis de fixtures réalistes, modifications concurrentes, cycles `observe`/`apply` alternés → `extract_all` identique sur les deux, `bounds` propre à chacun.
+- [x] **Step 2:** `scripts/cargo.sh test --workspace` → PASS ; portes sur `crates/client`.
 - [ ] **Step 3:** Vérification manuelle (Vianney, sur Windows, FreeTube fermé, après le plan 4 ou avec un serveur local `docker run` + client Rauthy de test) : `ftsync login`, `ftsync sync`, `ftsync status` ; noter si Rauthy accepte la redirection loopback à port variable — sinon ouvrir une tâche « port fixe configurable ».
-- [ ] **Step 4:** `git commit -m "test(client): end-to-end convergence over HTTP"`
+- [x] **Step 4:** `git commit -m "test(client): end-to-end convergence over HTTP"`
