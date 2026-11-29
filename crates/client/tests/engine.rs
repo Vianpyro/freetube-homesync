@@ -449,6 +449,46 @@ async fn confirming_some_collections_still_guards_the_others() {
     assert!(state.allow_deletions.is_empty(), "used once");
 }
 
+#[tokio::test]
+async fn restore_brings_the_servers_copy_back() {
+    let (_t, mut e) = synced().await;
+    e.data.clear(FileKind::Playlists);
+    e.observe().await.unwrap();
+    // Offline, an edit to keep.
+    e.data.put(FileKind::History, history("vid1", 300));
+    e.server.down.store(true, Ordering::SeqCst);
+    e.clock = t2;
+    assert!(e.observe().await.is_err());
+
+    let restored = ftsync_client::app::restore(&e.store).unwrap();
+    assert_eq!(restored, [Collection::Playlists, Collection::PlaylistItems]);
+    let (state, base) = e.store.load().unwrap();
+    assert!(base.is_empty() && state.blocked.is_empty() && !state.first_sync_done);
+    assert_eq!(
+        (state.cursor, state.outbox.len()),
+        (0, 1),
+        "the outbox is kept"
+    );
+    assert!(ftsync_client::app::restore(&e.store).unwrap().is_empty());
+
+    e.server.down.store(false, Ordering::SeqCst);
+    e.clock = t3;
+    let r = e.apply(&closed()).await.unwrap();
+    assert!(r.applied && r.blocked.is_empty(), "{r:?}");
+    let files = e.data.files.lock().unwrap().clone();
+    let playlists = &files[&FileKind::Playlists].docs;
+    assert!(playlists.contains_key("pl-music") && playlists.contains_key("pl-later"));
+    assert_eq!(
+        e.server.latest(&hkey("vid1")).unwrap().doc,
+        Some(history("vid1", 300)),
+        "the queued edit kept its time and won"
+    );
+    assert!(
+        e.server.pushed().iter().all(|c| c.doc.is_some()),
+        "no deletion sent"
+    );
+}
+
 fn app_confirm(e: &TestEngine) {
     let blocked = ftsync_client::app::confirm_deletions(&e.store).unwrap();
     assert_eq!(blocked, [Collection::Playlists, Collection::PlaylistItems]);

@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::app::{
     Anonymous, NoDataDir, check_url, collection_name, confirm_deletions, format_status,
-    format_tick, login_failure, now_ms, save_server_url,
+    format_tick, login_failure, now_ms, restore, save_server_url,
 };
 use crate::auth::{self, OidcTokens, SecretStore};
 use crate::config::{Config, ConfigError, client_dir};
@@ -48,6 +48,8 @@ pub enum Cmd {
     Status,
     /// Autoriser les suppressions massives à la prochaine synchro
     ConfirmDeletions,
+    /// Renoncer aux suppressions bloquées : récupérer la copie du serveur
+    Restore,
     /// Oublier la connexion (l'état local est conservé)
     Logout,
 }
@@ -143,6 +145,7 @@ pub async fn dispatch(
         Cmd::Run => run(config, paths, host).await,
         Cmd::Status => Ok(format_status(config, &store.load()?.0, store.last_sync())),
         Cmd::ConfirmDeletions => confirm(&store),
+        Cmd::Restore => restore_blocked(&store),
         Cmd::Logout => logout(config, host),
     }
 }
@@ -284,6 +287,18 @@ fn confirm(store: &Store) -> Result<String, CliError> {
     let names: Vec<_> = blocked.into_iter().map(collection_name).collect();
     Ok(format!(
         "La prochaine synchro supprimera dans : {}.",
+        names.join(", ")
+    ))
+}
+
+fn restore_blocked(store: &Store) -> Result<String, CliError> {
+    let blocked = restore(store)?;
+    if blocked.is_empty() {
+        return Ok("Aucune suppression bloquée.".into());
+    }
+    let names: Vec<_> = blocked.into_iter().map(collection_name).collect();
+    Ok(format!(
+        "La prochaine synchro récupère du serveur : {}.",
         names.join(", ")
     ))
 }

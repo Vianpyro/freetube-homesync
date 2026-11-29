@@ -268,6 +268,13 @@ async fn confirm_deletions_names_the_blocked_collections() {
         out.unwrap(),
         "La prochaine synchro supprimera dans : playlists."
     );
+    let out = run(Cmd::Restore, &d, &TestHost::default()).await;
+    assert_eq!(
+        out.unwrap(),
+        "La prochaine synchro récupère du serveur : playlists."
+    );
+    let out = run(Cmd::Restore, &d, &TestHost::default()).await;
+    assert_eq!(out.unwrap(), "Aucune suppression bloquée.");
 }
 
 #[tokio::test(start_paused = true)]

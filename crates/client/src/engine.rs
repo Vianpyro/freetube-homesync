@@ -261,8 +261,9 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
     }
 }
 
-/// Redo a first-sync union from cursor 0: the server may have lost changes.
-fn start_over(state: &mut State) {
+/// Redo a first-sync union from cursor 0: the server may have lost changes, or the base is
+/// given up.
+pub fn start_over(state: &mut State) {
     state.cursor = 0;
     state.first_sync_done = false;
 }

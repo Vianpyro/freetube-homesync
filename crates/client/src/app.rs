@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use ftsync_core::merge::Change;
-use ftsync_core::model::Collection;
+use ftsync_core::model::{Collection, Entries};
 
 use crate::auth::AuthError;
 use crate::config::{
     Config, ConfigError, current_os, freetube_data_dir_candidates, without_trailing_slash,
 };
-use crate::engine::{EngineError, Report};
+use crate::engine::{EngineError, Report, start_over};
 use crate::server::{SyncError, TokenSource};
 use crate::state::{State, StateError, Store};
 use crate::sync::Phase;
@@ -121,6 +121,23 @@ pub fn confirm_deletions(store: &Store) -> Result<Vec<Collection>, StateError> {
     Ok(state.blocked)
 }
 
+/// Gives up the blocked deletions instead: the base is forgotten (the outbox kept) and the
+/// next sync is a first sync, where the server wins, so it brings back the server's copy of
+/// what was deleted. Returns the collections that were blocked; with none it changes nothing.
+///
+/// # Errors
+/// Any `StateError` from loading or saving.
+pub fn restore(store: &Store) -> Result<Vec<Collection>, StateError> {
+    let (mut state, _) = store.load()?;
+    let blocked = std::mem::take(&mut state.blocked);
+    if !blocked.is_empty() {
+        state.allow_deletions.clear();
+        start_over(&mut state);
+        store.save(&state, &Entries::new())?;
+    }
+    Ok(blocked)
+}
+
 /// For the anonymous `GET /v1/config` that precedes any login.
 pub struct Anonymous;
 
@@ -205,11 +222,13 @@ pub fn format_tick(
 /// Shown when FreeTube opened between the probe and the write.
 pub const WRITE_ON_CLOSE: &str = " FreeTube est ouvert : écriture à sa fermeture.";
 
+const RESTORE: &str = "ftsync restore";
+
 /// The guard's notice for the collections it holds back.
 pub fn format_blocked(blocked: &[Collection]) -> String {
     let names: Vec<_> = blocked.iter().map(|c| collection_name(*c)).collect();
     format!(
-        "Suppressions bloquées ({}) : lancez `ftsync confirm-deletions` pour autoriser.",
+        "Suppressions bloquées ({}) : lancez `ftsync confirm-deletions` pour autoriser, ou `{RESTORE}` pour récupérer la copie du serveur.",
         names.join(", ")
     )
 }
@@ -242,7 +261,9 @@ pub fn format_status(config: &Config, state: &State, last_sync: Option<i64>) -> 
                 .iter()
                 .map(|c| format!("  - {}", collection_name(*c))),
         );
-        out.push("Lancez `ftsync confirm-deletions` pour autoriser.".into());
+        out.push(format!(
+            "Lancez `ftsync confirm-deletions` pour autoriser, ou `{RESTORE}` pour récupérer la copie du serveur."
+        ));
     }
     out.join("\n")
 }
@@ -317,6 +338,7 @@ mod tests {
         assert!(text.contains("  - pl/vid3 (playlist_items)"), "{text}");
         assert!(text.contains("  - playlists"), "{text}");
         assert!(text.contains("`ftsync confirm-deletions`"), "{text}");
+        assert!(text.contains("`ftsync restore`"), "{text}");
     }
 
     #[test]
@@ -466,7 +488,9 @@ mod tests {
         }
         let text = format_blocked(&[Collection::Playlists, Collection::History]);
         assert!(
-            text.contains("(playlists, history)") && text.contains("confirm-deletions"),
+            text.contains("(playlists, history)")
+                && text.contains("confirm-deletions")
+                && text.contains("`ftsync restore`"),
             "{text}"
         );
     }
