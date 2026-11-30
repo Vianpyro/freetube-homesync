@@ -17,9 +17,10 @@ Two programs ship together: `freetube-homesync` is the graphical tray app
 (status, "Sync now", sign-in, start at login), and `ftsync` is the command line.
 
 - **Windows**: download the release, then launch it. SmartScreen may warn about
-  an unsigned app: click "More info" then "Run anyway" (« Informations
-  complémentaires » then « Exécuter quand même » on a French Windows). On first
-  launch, use "Se connecter..." in the tray menu.
+  an unsigned app: click "More info" then "Run anyway" (Â« Informations
+  complÃ©mentaires Â» then Â« ExÃ©cuter quand mÃªme Â» on a French Windows). On first
+  launch the app asks for your server address; if you cancel, use
+  Â« Se connecterâ€¦ Â» in the tray menu.
 - **Linux**: put `freetube-homesync` and `ftsync` on your `PATH`, copy
   `packaging/linux/freetube-homesync.desktop` to `~/.local/share/applications/`
   and `packaging/freetube-homesync.svg` to
