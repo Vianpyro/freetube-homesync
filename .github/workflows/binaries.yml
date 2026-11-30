@@ -13,6 +13,10 @@ on:
       - scripts/windows.sh
       - scripts/macos-bundle.sh
       - crates/desktop/**
+      - crates/client/**
+      - crates/core/**
+      - Cargo.toml
+      - Cargo.lock
 
 permissions: {}
 
