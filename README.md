@@ -1,5 +1,7 @@
 # freetube-homesync
 
+[![CI](https://github.com/Vianpyro/freetube-homesync/actions/workflows/ci.yml/badge.svg)](https://github.com/Vianpyro/freetube-homesync/actions/workflows/ci.yml)
+
 Syncs FreeTube's history, playlists, subscriptions (profiles), settings and
 search history between devices through a small self-hosted server. Entries are
 merged one by one (last write wins, with tombstones), so two devices can be used
