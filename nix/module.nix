@@ -1,7 +1,7 @@
 # Home Manager module: `services.freetube-homesync.enable = true;`
 #
-# Installs `ftsync` and runs `ftsync run` for the session. Connect once with
-# `ftsync login <server>`; until then the service just waits.
+# Installs `ftsync` and `freetube-homesync` and runs the tray app for the
+# session. Connect once from its menu or with `ftsync login <server>`.
 self:
 {
   config,
@@ -36,7 +36,9 @@ in
         After = [ "graphical-session.target" ];
       };
       Service = {
-        ExecStart = "${lib.getExe cfg.package} run";
+        ExecStart = lib.getExe' cfg.package "freetube-homesync";
+        # Session start and updates belong to this module and the flake.
+        Environment = [ "FTSYNC_AUTOSTART_MANAGED=1" ];
         Restart = "on-failure";
         RestartSec = 30;
       };

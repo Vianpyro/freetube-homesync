@@ -4,6 +4,7 @@ FROM rust:1-bookworm
 RUN rustup component add clippy rustfmt llvm-tools-preview \
  && cargo install cargo-llvm-cov --locked \
  && apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+    libgtk-3-dev libxdo-dev libayatana-appindicator3-dev pkg-config \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*'
 COPY crapper /opt/tools/crapper
