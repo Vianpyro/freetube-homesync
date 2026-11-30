@@ -31,7 +31,7 @@ Download them for your OS from the
   « Se connecter… » in the tray menu. Windows 11 may put a new tray icon in the
   overflow area: click ^ next to the clock to find it, and drag it out to keep it
   in view.
-- **Linux** (`…-linux-x86_64.tar.gz`, x86_64 with glibc 2.36 or later): put
+- **Linux** (`…-linux-x86_64.tar.gz`, x86_64 with glibc 2.34 or later): put
   `freetube-homesync` and `ftsync` on your `PATH`, copy
   `freetube-homesync.desktop` to `~/.local/share/applications/` and
   `freetube-homesync.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
