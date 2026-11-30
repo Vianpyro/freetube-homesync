@@ -35,15 +35,20 @@ pub fn managed(var: Option<&str>) -> bool {
 pub struct Autostart(auto_launch::AutoLaunch);
 
 impl Autostart {
-    #[must_use]
-    pub fn for_current_exe() -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
+    /// # Errors
+    /// Why session start cannot be registered, as text.
+    pub fn for_current_exe() -> Result<Self, String> {
+        let exe =
+            std::env::current_exe().map_err(|e| format!("no path to this executable: {e}"))?;
+        let path = exe
+            .to_str()
+            .ok_or_else(|| format!("executable path is not UTF-8: {}", exe.display()))?;
         auto_launch::AutoLaunchBuilder::new()
             .set_app_name(APP_NAME)
-            .set_app_path(exe.to_str()?)
+            .set_app_path(path)
             .build()
-            .ok()
             .map(Self)
+            .map_err(|e| format!("auto-launch refused {path}: {e}"))
     }
 
     #[must_use]

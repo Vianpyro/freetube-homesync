@@ -96,12 +96,9 @@ fn main() {
     let autostart = if managed {
         None
     } else {
-        Autostart::for_current_exe().or_else(|| {
-            tracing::warn!(
-                "session start cannot be registered: no usable path to this executable, or auto-launch refused it"
-            );
-            None
-        })
+        Autostart::for_current_exe()
+            .inspect_err(|e| tracing::warn!("session start cannot be registered: {e}"))
+            .ok()
     };
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let runtime =
