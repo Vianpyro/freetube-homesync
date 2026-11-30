@@ -53,10 +53,12 @@ rustPlatform.buildRustPackage {
   ];
 
   # tray-icon dlopens the appindicator library, so the linker never records it.
-  # zenity backs the dialogs (tinyfiledialogs).
+  # zenity backs the dialogs (tinyfiledialogs). Nix owns session start (the Home
+  # Manager module), so a copy launched from the menu must not register one.
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath [ libayatana-appindicator ]} $out/bin/freetube-homesync
-    wrapProgram $out/bin/freetube-homesync --prefix PATH : ${zenity}/bin
+    wrapProgram $out/bin/freetube-homesync --prefix PATH : ${zenity}/bin \
+      --set FTSYNC_AUTOSTART_MANAGED 1
   '';
 
   postInstall = ''
