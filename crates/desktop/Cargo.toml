@@ -1,0 +1,12 @@
+[package]
+name = "ftsync-desktop"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "freetube-homesync"
+path = "src/main.rs"
+
+[dependencies]
+ftsync-client = { path = "../client" }
+ftsync-core = { path = "../core" }

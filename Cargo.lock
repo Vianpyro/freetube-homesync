@@ -943,6 +943,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftsync-desktop"
+version = "0.1.0"
+dependencies = [
+ "ftsync-client",
+ "ftsync-core",
+]
+
+[[package]]
 name = "ftsync-server"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,430 @@
+//! What the tray shows, derived from plain data so it can be tested without a GUI.
+
+use ftsync_client::app::{collection_name, local_time};
+use ftsync_client::daemon::{TickError, TickResult, outcome};
+use ftsync_client::sync::Outcome;
+use ftsync_core::model::Collection;
+
+/// A `TickResult` reduced to what the view needs; unlike `TickResult` it is `Send`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TickSummary {
+    Skipped,
+    Success,
+    Unreachable,
+    LoginRequired,
+    Setup(String),
+}
+
+impl TickSummary {
+    pub fn of(result: &TickResult) -> Self {
+        match result {
+            Ok(None) => Self::Skipped,
+            Err(TickError::Setup(why)) => Self::Setup(why.clone()),
+            _ => match outcome(result) {
+                Outcome::Success => Self::Success,
+                Outcome::Transient => Self::Unreachable,
+                Outcome::LoginRequired => Self::LoginRequired,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HealthKind {
+    #[default]
+    Unknown,
+    Ok,
+    Unreachable,
+    LoginRequired,
+    Setup(String),
+}
+
+/// The current health and when its streak started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Health {
+    pub since_ms: Option<i64>,
+    pub kind: HealthKind,
+}
+
+impl Health {
+    /// Folds a tick in; `since_ms` only moves when the kind changes.
+    #[must_use]
+    pub fn after(self, tick: &TickSummary, now_ms: i64) -> Self {
+        let kind = match tick {
+            TickSummary::Skipped => return self,
+            TickSummary::Success => HealthKind::Ok,
+            TickSummary::Unreachable => HealthKind::Unreachable,
+            TickSummary::LoginRequired => HealthKind::LoginRequired,
+            TickSummary::Setup(why) => HealthKind::Setup(why.clone()),
+        };
+        if kind == self.kind {
+            self
+        } else {
+            Self {
+                since_ms: Some(now_ms),
+                kind,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub version: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    SyncNow,
+    Login,
+    ConfirmDeletions,
+    Restore,
+    OpenUpdate(String),
+    ToggleAutostart,
+    Quit,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub configured: bool,
+    pub health: Health,
+    pub last_sync_ms: Option<i64>,
+    pub blocked: Vec<Collection>,
+    pub held: usize,
+    /// HTTP status of a push the server refused for good (e.g. 413).
+    pub push_refused: Option<u16>,
+    pub update: Option<Update>,
+    /// `None` when the autostart is managed elsewhere.
+    pub autostart: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconKind {
+    Ok,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayView {
+    pub icon: IconKind,
+    pub tooltip: String,
+    pub status: String,
+    pub last_sync: String,
+    pub items: Vec<(String, Action)>,
+    pub autostart: Option<bool>,
+}
+
+fn item(label: &str, action: Action) -> (String, Action) {
+    (label.to_owned(), action)
+}
+
+/// Status line and icon; precedence: unconfigured, login, refused push, setup, unreachable,
+/// blocked deletions, ok, unknown.
+fn status(s: &Snapshot) -> (String, IconKind) {
+    let since = || local_time(s.health.since_ms.unwrap_or_default());
+    match (&s.health.kind, s.push_refused) {
+        _ if !s.configured => ("Pas encore connecté".into(), IconKind::Warning),
+        (HealthKind::LoginRequired, _) => ("Reconnexion requise".into(), IconKind::Error),
+        (_, Some(code)) => (
+            format!("Envoi refusé par le serveur (HTTP {code})"),
+            IconKind::Error,
+        ),
+        (HealthKind::Setup(why), _) => (why.clone(), IconKind::Warning),
+        (HealthKind::Unreachable, _) => (
+            format!("Serveur injoignable depuis {}", since()),
+            IconKind::Warning,
+        ),
+        _ if !s.blocked.is_empty() => (
+            format!(
+                "Suppressions bloquées : {}",
+                s.blocked
+                    .iter()
+                    .map(|c| collection_name(*c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            IconKind::Warning,
+        ),
+        (HealthKind::Ok, _) => ("Synchronisé".into(), IconKind::Ok),
+        (HealthKind::Unknown, _) => ("Démarrage…".into(), IconKind::Ok),
+    }
+}
+
+pub fn view(s: &Snapshot) -> TrayView {
+    let (mut status, icon) = status(s);
+    match s.held {
+        0 => {}
+        1 => status.push_str(" — 1 changement écarté"),
+        n => status.push_str(&format!(" — {n} changements écartés")),
+    }
+    let mut items = Vec::new();
+    if !s.configured || s.health.kind == HealthKind::LoginRequired {
+        items.push(item("Se connecter…", Action::Login));
+    }
+    if s.configured {
+        items.push(item("Synchroniser maintenant", Action::SyncNow));
+    }
+    if !s.blocked.is_empty() {
+        items.push(item(
+            "Autoriser les suppressions…",
+            Action::ConfirmDeletions,
+        ));
+        items.push(item("Récupérer la copie du serveur…", Action::Restore));
+    }
+    if let Some(u) = &s.update {
+        items.push((
+            format!("Nouvelle version {} disponible", u.version),
+            Action::OpenUpdate(u.url.clone()),
+        ));
+    }
+    items.push(item("Quitter", Action::Quit));
+    TrayView {
+        icon,
+        tooltip: format!("FreeTube HomeSync — {status}"),
+        last_sync: format!(
+            "Dernière synchro : {}",
+            s.last_sync_ms.map_or_else(|| "jamais".into(), local_time)
+        ),
+        status,
+        items,
+        autostart: s.autostart,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ftsync_client::engine::EngineError;
+    use ftsync_client::server::SyncError;
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            configured: true,
+            health: Health::default(),
+            last_sync_ms: None,
+            blocked: vec![],
+            held: 0,
+            push_refused: None,
+            update: None,
+            autostart: None,
+        }
+    }
+
+    fn engine_err(e: SyncError) -> TickResult {
+        Err(TickError::Engine(EngineError::Sync(e)))
+    }
+
+    fn has(v: &TrayView, label: &str, a: Action) -> bool {
+        v.items.contains(&(label.to_owned(), a))
+    }
+
+    fn with(kind: HealthKind) -> Snapshot {
+        Snapshot {
+            health: Health {
+                since_ms: Some(0),
+                kind,
+            },
+            ..snap()
+        }
+    }
+
+    #[test]
+    fn tick_summary_maps_every_result() {
+        let of = |r: TickResult| TickSummary::of(&r);
+        assert_eq!(of(Ok(None)), TickSummary::Skipped);
+        assert_eq!(
+            of(Err(TickError::Setup("x".into()))),
+            TickSummary::Setup("x".into())
+        );
+        assert_eq!(
+            of(engine_err(SyncError::Unreachable("x".into()))),
+            TickSummary::Unreachable
+        );
+        assert_eq!(
+            of(engine_err(SyncError::Unauthorized)),
+            TickSummary::LoginRequired
+        );
+        assert_eq!(
+            of(Err(TickError::Engine(EngineError::FreeTubeRunning))),
+            TickSummary::Success
+        );
+    }
+
+    #[test]
+    fn skipped_changes_nothing() {
+        let h = Health {
+            since_ms: Some(5),
+            kind: HealthKind::Ok,
+        };
+        assert_eq!(h.clone().after(&TickSummary::Skipped, 9), h);
+    }
+
+    #[test]
+    fn unreachable_keeps_the_first_failure_time() {
+        let fail = TickSummary::of(&engine_err(SyncError::Unreachable("x".into())));
+        let h = Health::default()
+            .after(&TickSummary::Success, 1_000)
+            .after(&fail, 2_000)
+            .after(&fail, 3_000);
+        let v = view(&Snapshot {
+            health: h.clone(),
+            ..snap()
+        });
+        assert_eq!(
+            v.status,
+            format!("Serveur injoignable depuis {}", local_time(2_000))
+        );
+        assert_eq!(v.icon, IconKind::Warning);
+        let v = view(&Snapshot {
+            health: h.after(&TickSummary::Success, 4_000),
+            ..snap()
+        });
+        assert_eq!((v.status.as_str(), v.icon), ("Synchronisé", IconKind::Ok));
+    }
+
+    #[test]
+    fn login_required_offers_login() {
+        let v = view(&with(HealthKind::LoginRequired));
+        assert_eq!(
+            (v.status.as_str(), v.icon),
+            ("Reconnexion requise", IconKind::Error)
+        );
+        assert!(has(&v, "Se connecter…", Action::Login));
+        assert!(has(&v, "Synchroniser maintenant", Action::SyncNow));
+    }
+
+    #[test]
+    fn unconfigured_asks_to_connect() {
+        let v = view(&Snapshot {
+            configured: false,
+            ..with(HealthKind::Ok)
+        });
+        assert_eq!(v.status, "Pas encore connecté");
+        assert_eq!(v.items[0], ("Se connecter…".into(), Action::Login));
+        assert!(v.items.iter().all(|(_, a)| *a != Action::SyncNow));
+    }
+
+    #[test]
+    fn healthy_snapshot_has_no_login_item() {
+        let v = view(&with(HealthKind::Ok));
+        assert!(v.items.iter().all(|(_, a)| *a != Action::Login));
+        assert_eq!(
+            v.items[0],
+            ("Synchroniser maintenant".into(), Action::SyncNow)
+        );
+    }
+
+    #[test]
+    fn unknown_health_is_starting() {
+        let v = view(&snap());
+        assert_eq!((v.status.as_str(), v.icon), ("Démarrage…", IconKind::Ok));
+    }
+
+    #[test]
+    fn setup_missing_freetube_folder() {
+        let v = view(&with(HealthKind::Setup(
+            "Dossier FreeTube introuvable".into(),
+        )));
+        assert_eq!(
+            (v.status.as_str(), v.icon),
+            ("Dossier FreeTube introuvable", IconKind::Warning)
+        );
+    }
+
+    #[test]
+    fn blocked_deletions_add_two_items() {
+        let v = view(&Snapshot {
+            blocked: vec![Collection::History],
+            ..with(HealthKind::Ok)
+        });
+        assert!(has(
+            &v,
+            "Autoriser les suppressions…",
+            Action::ConfirmDeletions
+        ));
+        assert!(has(&v, "Récupérer la copie du serveur…", Action::Restore));
+        assert_eq!(v.icon, IconKind::Warning);
+        assert_eq!(v.status, "Suppressions bloquées : history");
+        let v = view(&with(HealthKind::Ok));
+        assert!(!has(
+            &v,
+            "Autoriser les suppressions…",
+            Action::ConfirmDeletions
+        ));
+        assert!(!has(&v, "Récupérer la copie du serveur…", Action::Restore));
+    }
+
+    #[test]
+    fn held_changes_are_counted() {
+        let v = view(&Snapshot {
+            held: 2,
+            ..with(HealthKind::Ok)
+        });
+        assert_eq!(v.status, "Synchronisé — 2 changements écartés");
+        assert_eq!(
+            v.tooltip,
+            "FreeTube HomeSync — Synchronisé — 2 changements écartés"
+        );
+        let v = view(&Snapshot {
+            held: 1,
+            ..with(HealthKind::Ok)
+        });
+        assert_eq!(v.status, "Synchronisé — 1 changement écarté");
+    }
+
+    #[test]
+    fn push_refused_is_an_error() {
+        let v = view(&Snapshot {
+            push_refused: Some(413),
+            ..with(HealthKind::Ok)
+        });
+        assert_eq!(v.status, "Envoi refusé par le serveur (HTTP 413)");
+        assert_eq!(v.icon, IconKind::Error);
+    }
+
+    #[test]
+    fn update_adds_link() {
+        let v = view(&Snapshot {
+            update: Some(Update {
+                version: "0.2.0".into(),
+                url: "u".into(),
+            }),
+            autostart: Some(true),
+            ..with(HealthKind::Ok)
+        });
+        assert!(has(
+            &v,
+            "Nouvelle version 0.2.0 disponible",
+            Action::OpenUpdate("u".into())
+        ));
+        assert_eq!(v.autostart, Some(true));
+    }
+
+    #[test]
+    fn last_sync_line() {
+        assert_eq!(view(&snap()).last_sync, "Dernière synchro : jamais");
+        let v = view(&Snapshot {
+            last_sync_ms: Some(86_400_000),
+            ..snap()
+        });
+        assert_eq!(
+            v.last_sync,
+            format!("Dernière synchro : {}", local_time(86_400_000))
+        );
+    }
+
+    #[test]
+    fn quit_is_always_last() {
+        let v = view(&Snapshot {
+            update: Some(Update {
+                version: "1".into(),
+                url: "u".into(),
+            }),
+            blocked: vec![Collection::History],
+            ..with(HealthKind::LoginRequired)
+        });
+        assert_eq!(v.items.last(), Some(&("Quitter".into(), Action::Quit)));
+    }
+}

@@ -200,7 +200,7 @@ fn held_line(c: &Change) -> String {
     format!("  - {id} ({})", collection_name(key.collection))
 }
 
-fn local_time(ms: i64) -> String {
+pub fn local_time(ms: i64) -> String {
     DateTime::from_timestamp_millis(ms).map_or_else(
         || "inconnue".into(),
         |t| {
