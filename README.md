@@ -17,8 +17,11 @@ at the same time. Users sign in with any OpenID Connect provider.
 
 Two programs ship together: `freetube-homesync` is the graphical tray app
 (status, "Sync now", sign-in, start at login), and `ftsync` is the command line.
+Download them for your OS from the
+[latest release](https://github.com/Vianpyro/freetube-homesync/releases/latest)
+(`SHA256SUMS` lists the archives' checksums). The apps are not signed.
 
-- **Windows**: download the release and move both exes to a permanent folder,
+- **Windows** (`…-windows-x86_64.zip`, with a `README.txt` in French): move both exes to a permanent folder,
   for example `%LOCALAPPDATA%\Programs\freetube-homesync`, *before* the first
   launch: the start-at-login entry remembers the path the app was started from.
   Then launch `freetube-homesync.exe`. SmartScreen may warn about
@@ -28,13 +31,20 @@ Two programs ship together: `freetube-homesync` is the graphical tray app
   « Se connecter… » in the tray menu. Windows 11 may put a new tray icon in the
   overflow area: click ^ next to the clock to find it, and drag it out to keep it
   in view.
-- **Linux**: put `freetube-homesync` and `ftsync` on your `PATH`, copy
-  `packaging/linux/freetube-homesync.desktop` to `~/.local/share/applications/`
-  and `packaging/freetube-homesync.svg` to
-  `~/.local/share/icons/hicolor/scalable/apps/`. It needs GTK 3, an
-  appindicator library (`libayatana-appindicator`) and `zenity`.
+- **Linux** (`…-linux-x86_64.tar.gz`, x86_64 with glibc 2.36 or later): put
+  `freetube-homesync` and `ftsync` on your `PATH`, copy
+  `freetube-homesync.desktop` to `~/.local/share/applications/` and
+  `freetube-homesync.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
+  It needs GTK 3, an appindicator library (`libayatana-appindicator`) and
+  `zenity`.
 - **NixOS**: see below.
-- **macOS**: coming with the release pipeline.
+- **macOS** (`…-macos-universal.zip`, macOS 11 or later, Intel and Apple
+  silicon): unzip it and move `FreeTube HomeSync.app` to Applications. On the
+  first launch, right-click the app → Open, then Open again: a double-click
+  only says it cannot be verified. Since macOS 15, open it once, then click
+  "Open Anyway" in System Settings → Privacy & Security. The app lives in the
+  menu bar. The command line is
+  `/Applications/FreeTube HomeSync.app/Contents/MacOS/ftsync`.
 
 ## Command line
 
