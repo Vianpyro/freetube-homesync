@@ -32,7 +32,8 @@ Download them for your OS from the
   overflow area: click ^ next to the clock to find it, and drag it out to keep it
   in view.
 - **Linux** (`…-linux-x86_64.tar.gz`, x86_64 with glibc 2.34 or later): put
-  `freetube-homesync` and `ftsync` on your `PATH`, copy
+  `freetube-homesync` and `ftsync` (extract it first: the files are in a
+  `freetube-homesync-vX.Y.Z/` folder) on your `PATH`, copy
   `freetube-homesync.desktop` to `~/.local/share/applications/` and
   `freetube-homesync.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
   It needs GTK 3, an appindicator library (`libayatana-appindicator`) and
@@ -80,3 +81,9 @@ PKCE, redirect `http://127.0.0.1:47821/callback`), optional `FTSYNC_BIND`
 Every account the issuer authenticates may sync. With a provider anyone can sign
 up to, set `FTSYNC_REQUIRED_CLAIM=name=value` (e.g. `groups=freetube`), or the
 server is open to everyone.
+
+## Releasing
+
+Releases are automatic after a green CI on `main` (`.github/release.sh`). If the builds of a
+release were not dispatched, start them by hand:
+`gh workflow run binaries.yml --ref vX.Y.Z` and `gh workflow run image.yml --ref vX.Y.Z`.

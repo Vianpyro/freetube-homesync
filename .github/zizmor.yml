@@ -1,7 +1,9 @@
 # Exceptions to zizmor's audits (lint job of ci.yml), each with why it is safe.
 rules:
   # release.sh pushes the bump commit with the checkout's credentials, and nothing else runs in
-  # that job: no artifact or later step could leak them
+  # that job: no artifact or later step could leak them. On a bump it also runs
+  # scripts/cargo.sh update --workspace in a container that mounts the checkout (cargo update runs
+  # no third-party build code).
   artipacked:
     ignore:
       - release.yml
