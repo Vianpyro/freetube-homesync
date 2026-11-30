@@ -76,4 +76,7 @@ notag=$(
 )
 [ "$notag" = v0.3.0 ] || { echo "release without tag: got '$notag', want 'v0.3.0'" >&2; exit 1; }
 
+# A release is latest only once its binaries are attached (binaries.yml)
+(cd "$tmp/repo" && DRY_RUN=1 bash "$root/.github/release.sh") | grep -q "^+ gh release create .* --latest=false" || { echo "release is not created with --latest=false" >&2; exit 1; }
+
 echo "release: ok"

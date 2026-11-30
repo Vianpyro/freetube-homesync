@@ -9,7 +9,9 @@ on:
     paths:
       - .github/workflows/binaries.yml
       - packaging/**
+      - scripts/dev.Dockerfile
       - scripts/linux.sh
+      - scripts/windows.Dockerfile
       - scripts/windows.sh
       - scripts/macos-bundle.sh
       - crates/desktop/**
@@ -80,7 +82,7 @@ jobs:
       # dist/linux belongs to the container's root: the other files come from their own folders
       - name: Package
         run: |
-          tar -czf "$ARCHIVE" -C dist/linux ftsync freetube-homesync \
+          tar -czf "$ARCHIVE" --transform "s,^,${ARCHIVE%-linux-x86_64.tar.gz}/," -C dist/linux ftsync freetube-homesync \
             -C "$PWD/packaging/linux" freetube-homesync.desktop \
             -C "$PWD/packaging" freetube-homesync.svg
           tar -tvzf "$ARCHIVE"
@@ -189,3 +191,5 @@ jobs:
           cat SHA256SUMS
           gh release upload "$GITHUB_REF_NAME" freetube-homesync-* SHA256SUMS \
             --clobber --repo "$GITHUB_REPOSITORY"
+          # Only now is the release complete: it becomes the latest
+          gh release edit "$GITHUB_REF_NAME" --latest --repo "$GITHUB_REPOSITORY"

@@ -42,7 +42,11 @@ if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
   echo "v$version is already released"
   exit 0
 fi
-run gh release create "v$version" --target "$(git rev-parse HEAD)" --generate-notes
+run gh release create "v$version" --target "$(git rev-parse HEAD)" --generate-notes --latest=false
 # A tag pushed with GITHUB_TOKEN triggers no workflow, but a dispatch does.
 run gh workflow run binaries.yml --ref "v$version"
 run gh workflow run image.yml --ref "v$version"
+# If a dispatch above failed after the release was created, the next run sees the tag and does
+# nothing: start the builds by hand, then binaries.yml marks the release latest.
+#   gh workflow run binaries.yml --ref vX.Y.Z
+#   gh workflow run image.yml --ref vX.Y.Z
