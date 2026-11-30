@@ -16,11 +16,16 @@ at the same time. Users sign in with any OpenID Connect provider.
 Two programs ship together: `freetube-homesync` is the graphical tray app
 (status, "Sync now", sign-in, start at login), and `ftsync` is the command line.
 
-- **Windows**: download the release, then launch it. SmartScreen may warn about
+- **Windows**: download the release and move both exes to a permanent folder,
+  for example `%LOCALAPPDATA%\Programs\freetube-homesync`, *before* the first
+  launch: the start-at-login entry remembers the path the app was started from.
+  Then launch `freetube-homesync.exe`. SmartScreen may warn about
   an unsigned app: click "More info" then "Run anyway" (« Informations
   complémentaires » then « Exécuter quand même » on a French Windows). On first
   launch the app asks for your server address; if you cancel, use
-  « Se connecter… » in the tray menu.
+  « Se connecter… » in the tray menu. Windows 11 may put a new tray icon in the
+  overflow area: click ^ next to the clock to find it, and drag it out to keep it
+  in view.
 - **Linux**: put `freetube-homesync` and `ftsync` on your `PATH`, copy
   `packaging/linux/freetube-homesync.desktop` to `~/.local/share/applications/`
   and `packaging/freetube-homesync.svg` to
