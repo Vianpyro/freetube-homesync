@@ -1,6 +1,8 @@
 //! What the tray shows, derived from plain data so it can be tested without a GUI.
 
 use ftsync_client::app::{collection_name, local_time};
+use ftsync_client::cli::Paths;
+use ftsync_client::config::Config;
 use ftsync_client::daemon::{TickError, TickResult, outcome};
 use ftsync_client::sync::Outcome;
 use ftsync_core::model::Collection;
@@ -137,18 +139,60 @@ fn status(s: &Snapshot) -> (String, IconKind) {
             IconKind::Warning,
         ),
         _ if !s.blocked.is_empty() => (
-            format!(
-                "Suppressions bloquées : {}",
-                s.blocked
-                    .iter()
-                    .map(|c| collection_name(*c))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            format!("Suppressions bloquées : {}", names(&s.blocked)),
             IconKind::Warning,
         ),
         (HealthKind::Ok, _) => ("Synchronisé".into(), IconKind::Ok),
         (HealthKind::Unknown, _) => ("Démarrage…".into(), IconKind::Ok),
+    }
+}
+
+fn names(blocked: &[Collection]) -> String {
+    blocked
+        .iter()
+        .map(|c| collection_name(*c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What the tray shows now: the config and state on disk, read again each time (defaults when
+/// missing or unreadable), with what the app itself tracks.
+pub fn snapshot(
+    paths: &Paths,
+    health: &Health,
+    update: Option<&Update>,
+    autostart: Option<bool>,
+) -> Snapshot {
+    let store = paths.store();
+    let (blocked, held, push_refused) = match store.load() {
+        Ok((s, _)) => (s.blocked, s.held.len(), s.push_refused),
+        Err(e) => {
+            tracing::warn!("state unreadable for the tray: {e}");
+            (Vec::new(), 0, None)
+        }
+    };
+    Snapshot {
+        configured: Config::load(&paths.config).is_ok_and(|c| c.server_url.is_some()),
+        health: health.clone(),
+        last_sync_ms: store.last_sync(),
+        blocked,
+        held,
+        push_refused,
+        update: update.cloned(),
+        autostart,
+    }
+}
+
+/// The question before `ConfirmDeletions` (or, with `restore`, before `Restore`).
+pub fn confirm_question(restore: bool, blocked: &[Collection]) -> String {
+    let names = names(blocked);
+    if restore {
+        format!(
+            "Récupérer la copie du serveur pour : {names} ?
+Les suppressions faites sur cet appareil seront annulées."
+        )
+    } else {
+        format!("Autoriser la prochaine synchro à supprimer dans : {names} ?")
     }
 }
 
@@ -412,6 +456,66 @@ mod tests {
         assert_eq!(
             v.last_sync,
             format!("Dernière synchro : {}", local_time(86_400_000))
+        );
+    }
+
+    #[test]
+    fn snapshot_reads_config_and_state_and_tolerates_their_absence() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::new(t.path(), t.path(), std::time::Duration::ZERO);
+        let health = with(HealthKind::Ok).health;
+        let s = snapshot(&paths, &health, None, Some(true));
+        assert!(!s.configured);
+        assert_eq!((s.blocked.len(), s.held, s.push_refused), (0, 0, None));
+        assert_eq!((s.last_sync_ms, s.autostart), (None, Some(true)));
+        assert_eq!(s.health, health);
+
+        std::fs::write(
+            &paths.config,
+            "server_url = \"https://sync.example\"
+",
+        )
+        .unwrap();
+        std::fs::write(t.path().join("state.json"), "not json").unwrap();
+        paths.store().save_last_sync(42);
+        let u = Update {
+            version: "9".into(),
+            url: "u".into(),
+        };
+        let s = snapshot(&paths, &health, Some(&u), None);
+        assert!(s.configured);
+        assert_eq!(
+            (s.last_sync_ms, s.update, s.autostart),
+            (Some(42), Some(u), None)
+        );
+        assert!(s.blocked.is_empty());
+    }
+
+    #[test]
+    fn snapshot_reads_blocked_held_and_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::new(t.path(), t.path(), std::time::Duration::ZERO);
+        let store = paths.store();
+        let (mut state, base) = store.load().unwrap();
+        state.blocked = vec![Collection::History];
+        state.push_refused = Some(413);
+        store.save(&state, &base).unwrap();
+        let s = snapshot(&paths, &Health::default(), None, None);
+        assert_eq!(s.blocked, [Collection::History]);
+        assert_eq!(s.push_refused, Some(413));
+    }
+
+    #[test]
+    fn confirm_questions_name_the_collections() {
+        let both = [Collection::History, Collection::Playlists];
+        assert_eq!(
+            confirm_question(false, &both),
+            "Autoriser la prochaine synchro à supprimer dans : history, playlists ?"
+        );
+        assert_eq!(
+            confirm_question(true, &both[..1]),
+            "Récupérer la copie du serveur pour : history ?
+Les suppressions faites sur cet appareil seront annulées."
         );
     }
 
