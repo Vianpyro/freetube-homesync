@@ -10,3 +10,5 @@ path = "src/main.rs"
 [dependencies]
 ftsync-client = { path = "../client" }
 ftsync-core = { path = "../core" }
+reqwest = { workspace = true }
+serde = { workspace = true }

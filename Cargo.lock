@@ -948,6 +948,8 @@ version = "0.1.0"
 dependencies = [
  "ftsync-client",
  "ftsync-core",
+ "reqwest",
+ "serde",
 ]
 
 [[package]]
