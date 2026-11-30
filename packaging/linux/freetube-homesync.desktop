@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FreeTube HomeSync
+Comment=Syncs FreeTube data through a self-hosted server
+Exec=freetube-homesync
+Icon=freetube-homesync
+Categories=Network;Utility;
+StartupNotify=false

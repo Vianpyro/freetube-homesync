@@ -8,9 +8,27 @@ at the same time. Users sign in with any OpenID Connect provider.
 - `crates/server`: HTTP API + SQLite, shipped as `ghcr.io/vianpyro/freetube-homesync-server`.
 - `crates/client`: `ftsync`, which watches FreeTube's data directory and only
   writes to it while FreeTube is closed.
+- `crates/desktop`: `freetube-homesync`, the same sync behind a tray icon.
 - Design: [docs/superpowers/specs/2026-11-28-freetube-homesync-design.md](docs/superpowers/specs/2026-11-28-freetube-homesync-design.md).
 
-## Client
+## Install
+
+Two programs ship together: `freetube-homesync` is the graphical tray app
+(status, "Sync now", sign-in, start at login), and `ftsync` is the command line.
+
+- **Windows**: download the release, then launch it. SmartScreen may warn about
+  an unsigned app: click "More info" then "Run anyway" (« Informations
+  complémentaires » then « Exécuter quand même » on a French Windows). On first
+  launch, use "Se connecter..." in the tray menu.
+- **Linux**: put `freetube-homesync` and `ftsync` on your `PATH`, copy
+  `packaging/linux/freetube-homesync.desktop` to `~/.local/share/applications/`
+  and `packaging/freetube-homesync.svg` to
+  `~/.local/share/icons/hicolor/scalable/apps/`. It needs GTK 3, an
+  appindicator library (`libayatana-appindicator`) and `zenity`.
+- **NixOS**: see below.
+- **macOS**: coming with the release pipeline.
+
+## Command line
 
 ```sh
 ftsync login https://freetube.example.com   # once per device, opens the browser
@@ -29,7 +47,7 @@ freetube-homesync.url = "github:Vianpyro/freetube-homesync";
 
 # Home Manager configuration
 imports = [ inputs.freetube-homesync.homeManagerModules.default ];
-services.freetube-homesync.enable = true;  # `ftsync run` as a user service
+services.freetube-homesync.enable = true;  # `freetube-homesync` as a user service
 ```
 
 Tokens are stored in the Secret Service (KWallet, GNOME Keyring).
