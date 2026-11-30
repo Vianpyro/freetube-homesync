@@ -14,8 +14,14 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
-  cargoBuildFlags = [ "-p" "ftsync-client" ];
-  cargoTestFlags = [ "-p" "ftsync-client" ];
+  cargoBuildFlags = [
+    "-p"
+    "ftsync-client"
+  ];
+  cargoTestFlags = [
+    "-p"
+    "ftsync-client"
+  ];
 
   meta = {
     description = "FreeTube sync client for a self-hosted freetube-homesync server";
