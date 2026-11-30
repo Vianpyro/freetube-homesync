@@ -80,7 +80,8 @@ pub async fn run<F: Future<Output = ()>>(
     }
 }
 
-fn outcome(result: &TickResult) -> Outcome {
+/// How `run` treats a tick: the delay before the next one and the notices.
+pub fn outcome(result: &TickResult) -> Outcome {
     match result {
         Ok(_) => Outcome::Success,
         Err(TickError::Setup(_)) => Outcome::Transient,

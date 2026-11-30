@@ -17,7 +17,7 @@ use ftsync_client::{
     app::NoDataDir,
     cli::{CliError, Cmd, Host, Paths, execute, exit_status},
     config::Config,
-    daemon::{Line, Session, TickError, locked_tick},
+    daemon::{Line, Session, TickError, TickResult, locked_tick},
     datadir::{DataDir, DataDirError},
     engine::Engine,
     lock::lock_instance,
@@ -61,6 +61,13 @@ struct TestHost {
     printed: Mutex<Vec<Line>>,
     /// How long `run` lasts (virtual time in paused tests).
     run_for: Duration,
+    /// Whether each tick `run` reported was a `Setup` error.
+    seen: Mutex<Vec<bool>>,
+    /// The delays `run` asked to wait, which return at once; `run` stops after `stop_after` of
+    /// them when it is not 0.
+    sleeps: Mutex<Vec<Duration>>,
+    stop_after: usize,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl TestHost {
@@ -92,8 +99,36 @@ impl Host for TestHost {
     fn print(&self, line: Line) {
         self.printed.lock().unwrap().push(line);
     }
+    fn tick_seen(&self, result: &TickResult) {
+        let setup = matches!(result, Err(TickError::Setup(_)));
+        self.seen.lock().unwrap().push(setup);
+    }
+    fn sleep(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        let mut sleeps = self.sleeps.lock().unwrap();
+        sleeps.push(delay);
+        let last = sleeps.len() == self.stop_after;
+        let (stop_after, wake) = (self.stop_after, self.wake.clone());
+        async move {
+            if stop_after == 0 {
+                tokio::time::sleep(delay).await;
+                return;
+            }
+            if last {
+                wake.notify_one();
+            }
+            // Lets the task that turns the shutdown into a stop signal run.
+            tokio::task::yield_now().await;
+        }
+    }
     fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static {
-        tokio::time::sleep(self.run_for)
+        let (run_for, wake, by_sleeps) = (self.run_for, self.wake.clone(), self.stop_after > 0);
+        async move {
+            if by_sleeps {
+                wake.notified().await;
+            } else {
+                tokio::time::sleep(run_for).await;
+            }
+        }
     }
 }
 
@@ -317,6 +352,32 @@ async fn run_waits_for_freetube_folder() {
     assert!(
         matches!(&printed[..], [Line::Err(l)] if l.contains("Dossier de données FreeTube introuvable")),
         "{printed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_reports_every_tick_to_the_host() {
+    let d = dirs("");
+    let host = TestHost {
+        run_for: Duration::from_secs(100),
+        ..TestHost::default()
+    };
+    run(Cmd::Run, &d, &host).await.unwrap();
+    assert_eq!(*host.seen.lock().unwrap(), [true, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_waits_through_the_host() {
+    let d = dirs("");
+    let host = TestHost {
+        stop_after: 3,
+        ..TestHost::default()
+    };
+    run(Cmd::Run, &d, &host).await.unwrap();
+    let secs = |s| Duration::from_secs(s);
+    assert_eq!(
+        *host.sleeps.lock().unwrap(),
+        [secs(60), secs(120), secs(240)]
     );
 }
 

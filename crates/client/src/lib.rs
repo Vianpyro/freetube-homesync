@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod datadir;
 pub mod engine;
 pub mod lock;
+pub mod os;
 pub mod probe;
 pub mod server;
 pub mod state;

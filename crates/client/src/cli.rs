@@ -108,6 +108,12 @@ pub trait Host {
     fn print(&self, line: Line);
     /// Resolves when `run` must stop (Ctrl-C, SIGTERM).
     fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static;
+    /// Called with every tick `run` makes, skipped ones included (`Ok(None)`).
+    fn tick_seen(&self, _result: &TickResult) {}
+    /// Waits `delay` between two ticks of `run`; a host can wake `run` early or watch the delays.
+    fn sleep(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(delay)
+    }
 }
 
 type Http<S> = HttpServer<OidcTokens<S>>;
@@ -251,7 +257,7 @@ struct Runner<'a, H: Host> {
 impl<H: Host> Ticker for Runner<'_, H> {
     async fn tick(&mut self) -> TickResult {
         let (host, paths, server) = (self.host, self.paths, &mut self.server);
-        locked_tick(
+        let result = locked_tick(
             &paths.state,
             &mut self.session,
             &mut self.last,
@@ -262,7 +268,9 @@ impl<H: Host> Ticker for Runner<'_, H> {
                 open_session(&config, paths, host).await
             },
         )
-        .await
+        .await;
+        host.tick_seen(&result);
+        result
     }
 
     fn server(&self) -> Option<&str> {
@@ -285,9 +293,15 @@ async fn run(config: &Config, paths: &Paths, host: &impl Host) -> Result<String,
         server: config.server_url.clone(),
     };
     let poll = Duration::from_secs(config.poll_secs);
-    daemon::run(&mut runner, poll, stop, tokio::time::sleep, |l| {
-        host.print(l);
-    })
+    daemon::run(
+        &mut runner,
+        poll,
+        stop,
+        |d| host.sleep(d),
+        |l| {
+            host.print(l);
+        },
+    )
     .await;
     Ok(String::new())
 }

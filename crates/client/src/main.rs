@@ -1,15 +1,16 @@
 //! `ftsync`: argument parsing, logging and the OS behind `cli::Host`; the commands live in
 //! the library.
-use std::{future::Future, path::PathBuf, process::ExitCode};
+use std::{future::Future, process::ExitCode};
 
 use clap::Parser;
 use ftsync_client::{
-    app::{NoDataDir, user_data_dir},
+    app::NoDataDir,
     auth::KeyringStore,
     cli::{Cli, Host, Paths, execute, exit_status},
     config::Config,
     daemon::Line,
     datadir::FsDataDir,
+    os::Os,
     probe::SysinfoProbe,
 };
 use tracing_subscriber::EnvFilter;
@@ -38,15 +39,11 @@ async fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-struct RealHost {
-    backups: PathBuf,
-}
+struct RealHost(Os);
 
 impl RealHost {
     fn new(paths: &Paths) -> Self {
-        Self {
-            backups: paths.state.join("backups"),
-        }
+        Self(Os::new(paths))
     }
 }
 
@@ -56,26 +53,19 @@ impl Host for RealHost {
     type Probe = SysinfoProbe;
 
     fn secret_store(&self, url: &str) -> KeyringStore {
-        KeyringStore {
-            account: url.to_owned(),
-        }
+        self.0.secret_store(url)
     }
 
     fn data_dir(&self, config: &Config) -> Result<FsDataDir, NoDataDir> {
-        Ok(FsDataDir {
-            dir: user_data_dir(config)?,
-            backup_dir: self.backups.clone(),
-        })
+        self.0.data_dir(config)
     }
 
     fn probe(&self, config: &Config) -> SysinfoProbe {
-        SysinfoProbe {
-            names: config.process_names.clone(),
-        }
+        self.0.probe(config)
     }
 
     fn open_browser(&self, url: &str) -> bool {
-        webbrowser::open(url).is_ok()
+        self.0.open_browser(url)
     }
 
     fn print(&self, line: Line) {
