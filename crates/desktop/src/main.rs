@@ -6,8 +6,13 @@ mod host;
 
 use std::{
     fs::File,
+    panic::AssertUnwindSafe,
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -18,17 +23,20 @@ use ftsync_client::{
     os::Os,
 };
 use ftsync_desktop::{
-    icon,
+    dialog, icon,
     session::{self, AppLock, Autostart},
     update,
-    view::{Action, Health, TickSummary, TrayView, confirm_question, snapshot, view},
+    view::{
+        Action, Health, TickSummary, TrayView, Update, confirm_question, menu_changed, snapshot,
+        view,
+    },
 };
 use host::{DesktopHost, UiEvent};
 use tao::{
     event::{Event, StartCause},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
 };
-use tinyfiledialogs::{MessageBoxIcon, YesNo, input_box, message_box_ok, message_box_yes_no};
+use tinyfiledialogs::MessageBoxIcon;
 use tokio::{
     runtime::Handle,
     sync::{Notify, watch},
@@ -39,7 +47,8 @@ use tray_icon::{
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 
-const TITLE: &str = "FreeTube HomeSync";
+/// The status once `run` ended without a Quit (it failed, or panicked).
+const STOPPED: &str = "La synchronisation s'est arrêtée : relancez FreeTube HomeSync.";
 
 /// What the actions share, on the runtime's threads.
 struct App {
@@ -81,17 +90,19 @@ fn main() {
     let _lock = match AppLock::acquire(&paths.state) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            message_box_ok(
-                TITLE,
-                "FreeTube HomeSync est déjà lancé.",
-                MessageBoxIcon::Info,
-            );
+            dialog::message("FreeTube HomeSync est déjà lancé.", MessageBoxIcon::Info);
             return;
         }
         Err(e) => fatal(&format!("Erreur : {e}")),
     };
     // After the lock, so that a second launch leaves the first one's log alone.
     log_to(&paths.state);
+    // A panic is invisible without a console: put it in the log too.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("{info}");
+        default_hook(info);
+    }));
     let managed = session::managed(std::env::var("FTSYNC_AUTOSTART_MANAGED").ok().as_deref());
     let autostart = if managed {
         None
@@ -125,8 +136,7 @@ fn main() {
         let _ = proxy.send_event(UiEvent::Menu(e.id));
     })));
 
-    let (mut tray, mut shown, mut health, mut latest) =
-        (None::<TrayIcon>, None::<TrayView>, Health::default(), None);
+    let (mut shown, mut health, mut latest) = (None::<Shown>, Health::default(), None);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -137,12 +147,12 @@ fn main() {
             // A failed check does not withdraw a version already offered.
             Event::UserEvent(UiEvent::Update(u)) => latest = u.or(latest.take()),
             Event::UserEvent(UiEvent::Menu(menu_id)) => {
-                match shown.as_ref().and_then(|v| action(v, &menu_id)) {
+                match shown.as_ref().and_then(|s| action(&s.view, &menu_id)) {
                     Some(Action::Quit) => {
                         let _ = stop_tx.send(true);
                         // A tick in flight ends first; past 5 s, leave anyway.
                         let _ = done.recv_timeout(Duration::from_secs(5));
-                        tray = None;
+                        shown = None;
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -152,31 +162,70 @@ fn main() {
             }
             _ => return,
         }
-        let s = snapshot(
-            &app.paths,
-            &health,
-            latest.as_ref(),
-            app.autostart.as_ref().map(Autostart::is_enabled),
-        );
-        let v = view(&s);
-        if let Some(t) = &tray {
-            t.set_menu(Some(Box::new(menu(&v))));
-            log_err("icon", t.set_icon(Some(icon_of(&v))));
-            log_err("tooltip", t.set_tooltip(Some(&v.tooltip)));
-        } else {
-            // Built once the loop runs, as tray-icon's tao example does.
-            let built = TrayIconBuilder::new()
-                .with_menu(Box::new(menu(&v)))
-                .with_icon(icon_of(&v))
-                .with_tooltip(&v.tooltip)
-                .build();
-            tray = Some(built.unwrap_or_else(|e| fatal(&format!("Erreur : {e}"))));
-            if !s.configured {
-                act(&app, Action::Login);
-            }
-        }
-        shown = Some(v);
+        refresh(&app, &mut shown, &health, latest.as_ref());
     });
+}
+
+/// The tray, the entries whose text changes in place, and what it shows.
+struct Shown {
+    tray: TrayIcon,
+    entries: Entries,
+    view: TrayView,
+}
+
+struct Entries {
+    status: MenuItem,
+    last_sync: MenuItem,
+    autostart: Option<CheckMenuItem>,
+}
+
+/// Reads the snapshot again and shows it, touching only what changed. The first call builds
+/// the tray (once the loop runs, as tray-icon's tao example does) and, on a first run, logs in.
+fn refresh(app: &Arc<App>, shown: &mut Option<Shown>, health: &Health, latest: Option<&Update>) {
+    let autostart = app.autostart.as_ref().map(Autostart::is_enabled);
+    let snap = snapshot(&app.paths, health, latest, autostart);
+    let v = view(&snap);
+    let Some(s) = shown else {
+        let (menu, entries) = menu(&v);
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_icon(icon_of(&v))
+            .with_tooltip(&v.tooltip)
+            .build()
+            .unwrap_or_else(|e| fatal(&format!("Erreur : {e}")));
+        *shown = Some(Shown {
+            tray,
+            entries,
+            view: v,
+        });
+        if !snap.configured {
+            act(app, Action::Login);
+        }
+        return;
+    };
+    if menu_changed(&s.view, &v) {
+        let (menu, entries) = menu(&v);
+        s.tray.set_menu(Some(Box::new(menu)));
+        s.entries = entries;
+    } else {
+        if s.view.status != v.status {
+            s.entries.status.set_text(&v.status);
+        }
+        if s.view.last_sync != v.last_sync {
+            s.entries.last_sync.set_text(&v.last_sync);
+        }
+        // Also after a click, which ticks the box whether or not the registration worked.
+        if let (Some(check), Some(on)) = (&s.entries.autostart, v.autostart) {
+            check.set_checked(on);
+        }
+    }
+    if s.view.icon != v.icon {
+        log_err("icon", s.tray.set_icon(Some(icon_of(&v))));
+    }
+    if s.view.tooltip != v.tooltip {
+        log_err("tooltip", s.tray.set_tooltip(Some(&v.tooltip)));
+    }
+    s.view = v;
 }
 
 /// `run` on its own thread, since its future is not `Send`; the channel says when it ended.
@@ -184,12 +233,16 @@ fn start_run(app: &Arc<App>) -> mpsc::Receiver<()> {
     let (done_tx, done) = mpsc::channel();
     let app = Arc::clone(app);
     std::thread::spawn(move || {
-        if let Err(e) = app
-            .handle
-            .block_on(execute(Cmd::Run, &app.paths, &app.host()))
-        {
+        // The panic hook has logged a panic already.
+        let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            app.handle
+                .block_on(execute(Cmd::Run, &app.paths, &app.host()))
+        }));
+        if let Ok(Err(e)) = &run {
             tracing::error!("run stopped: {e}");
-            let why = TickSummary::Setup(format!("Erreur : {e}"));
+        }
+        if !*app.stop.borrow() {
+            let why = TickSummary::Setup(STOPPED.into());
             let _ = app.proxy.send_event(UiEvent::Tick(why));
         }
         let _ = done_tx.send(());
@@ -225,21 +278,46 @@ fn act(app: &Arc<App>, action: Action) {
     });
 }
 
+/// Set while a login runs: a second click would open a second address box.
+static LOGIN_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct LoginBusy;
+
+impl Drop for LoginBusy {
+    fn drop(&mut self) {
+        LOGIN_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 fn login(app: &App) {
+    if LOGIN_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _busy = LoginBusy;
+    #[cfg(windows)]
+    if vbscript_missing() {
+        error(
+            "VBScript est désactivé sur cet ordinateur : la fenêtre de saisie de l'adresse ne \
+             peut pas s'ouvrir.\nConnectez-vous depuis un terminal : ftsync login https://…",
+        );
+        return;
+    }
     let current = Config::load(&app.paths.config)
         .ok()
         .and_then(|c| c.server_url);
     let first = current.is_none();
     let mut answer = current.unwrap_or_default();
     let server_url = loop {
-        let Some(input) = input_box(TITLE, "Adresse du serveur de synchronisation :", &answer)
-        else {
+        let Some(input) = dialog::input("Adresse du serveur de synchronisation :", &answer) else {
             return;
         };
         match check_url(&input) {
             Ok(url) => break url,
             Err(e) => {
-                error(&format!("Erreur : {e}"));
+                error(&format!(
+                    "Adresse invalide : elle doit commencer par https:// \
+                     (ex. https://freetube.example.com).\n{e}"
+                ));
                 answer = input;
             }
         }
@@ -268,9 +346,7 @@ fn unblock(app: &App, restore: bool) {
     if blocked.is_empty() {
         return;
     }
-    let question = confirm_question(restore, &blocked);
-    let yes =
-        message_box_yes_no(TITLE, &question, MessageBoxIcon::Question, YesNo::No) == YesNo::Yes;
+    let yes = dialog::ask(&confirm_question(restore, &blocked));
     let cmd = if restore {
         Cmd::Restore
     } else {
@@ -279,6 +355,13 @@ fn unblock(app: &App, restore: bool) {
     if yes && app.command(cmd) {
         app.wake.notify_one();
     }
+}
+
+/// The Windows input box runs a generated .vbs: without VBScript it never returns.
+#[cfg(windows)]
+fn vbscript_missing() -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    !Path::new(&root).join(r"System32\vbscript.dll").exists()
 }
 
 async fn watch_updates(proxy: EventLoopProxy<UiEvent>) {
@@ -328,28 +411,35 @@ fn action(v: &TrayView, menu_id: &MenuId) -> Option<Action> {
         .cloned()
 }
 
-fn menu(v: &TrayView) -> Menu {
+fn menu(v: &TrayView) -> (Menu, Entries) {
     let menu = Menu::new();
     let add = |item: &dyn IsMenuItem| log_err("menu", menu.append(item));
-    add(&MenuItem::new(&v.status, false, None));
-    add(&MenuItem::new(&v.last_sync, false, None));
+    let entries = Entries {
+        status: MenuItem::new(&v.status, false, None),
+        last_sync: MenuItem::new(&v.last_sync, false, None),
+        autostart: v.autostart.map(|on| {
+            CheckMenuItem::with_id(
+                id(&Action::ToggleAutostart),
+                "Lancer à l'ouverture de session",
+                true,
+                on,
+                None,
+            )
+        }),
+    };
+    add(&entries.status);
+    add(&entries.last_sync);
     add(&PredefinedMenuItem::separator());
     for (label, a) in &v.items {
         if *a == Action::Quit {
-            if let Some(on) = v.autostart {
-                add(&CheckMenuItem::with_id(
-                    id(&Action::ToggleAutostart),
-                    "Lancer à l'ouverture de session",
-                    true,
-                    on,
-                    None,
-                ));
+            if let Some(check) = &entries.autostart {
+                add(check);
             }
             add(&PredefinedMenuItem::separator());
         }
         add(&MenuItem::with_id(id(a), label, true, None));
     }
-    menu
+    (menu, entries)
 }
 
 fn icon_of(v: &TrayView) -> Icon {
@@ -379,7 +469,7 @@ fn log_to(state: &Path) {
 }
 
 fn error(message: &str) {
-    message_box_ok(TITLE, message, MessageBoxIcon::Error);
+    dialog::message(message, MessageBoxIcon::Error);
 }
 
 fn fatal(message: &str) -> ! {
