@@ -4,6 +4,8 @@ use ftsync_client::app::{collection_name, local_time};
 use ftsync_client::cli::Paths;
 use ftsync_client::config::Config;
 use ftsync_client::daemon::{TickError, TickResult, outcome};
+use ftsync_client::engine::EngineError;
+use ftsync_client::server::SyncError;
 use ftsync_client::sync::Outcome;
 use ftsync_core::model::Collection;
 
@@ -12,7 +14,10 @@ use ftsync_core::model::Collection;
 pub enum TickSummary {
     Skipped,
     Success,
+    /// The server could not be reached (network failure or timeout).
     Unreachable,
+    /// Any other failure worth retrying; the details are in the log.
+    Failed,
     LoginRequired,
     Setup(String),
 }
@@ -22,9 +27,12 @@ impl TickSummary {
         match result {
             Ok(None) => Self::Skipped,
             Err(TickError::Setup(why)) => Self::Setup(why.clone()),
+            Err(TickError::Engine(EngineError::Sync(SyncError::Unreachable(_)))) => {
+                Self::Unreachable
+            }
             _ => match outcome(result) {
                 Outcome::Success => Self::Success,
-                Outcome::Transient => Self::Unreachable,
+                Outcome::Transient => Self::Failed,
                 Outcome::LoginRequired => Self::LoginRequired,
             },
         }
@@ -37,6 +45,7 @@ pub enum HealthKind {
     Unknown,
     Ok,
     Unreachable,
+    Failed,
     LoginRequired,
     Setup(String),
 }
@@ -56,6 +65,7 @@ impl Health {
             TickSummary::Skipped => return self,
             TickSummary::Success => HealthKind::Ok,
             TickSummary::Unreachable => HealthKind::Unreachable,
+            TickSummary::Failed => HealthKind::Failed,
             TickSummary::LoginRequired => HealthKind::LoginRequired,
             TickSummary::Setup(why) => HealthKind::Setup(why.clone()),
         };
@@ -122,8 +132,8 @@ fn item(label: &str, action: Action) -> (String, Action) {
     (label.to_owned(), action)
 }
 
-/// Status line and icon; precedence: unconfigured, login, refused push, setup, unreachable,
-/// blocked deletions, ok, unknown.
+/// Status line and icon; precedence: unconfigured, login, refused push, setup, unreachable or
+/// failed, blocked deletions, ok, unknown.
 fn status(s: &Snapshot) -> (String, IconKind) {
     let since = || local_time(s.health.since_ms.unwrap_or_default());
     match (&s.health.kind, s.push_refused) {
@@ -134,8 +144,8 @@ fn status(s: &Snapshot) -> (String, IconKind) {
             IconKind::Error,
         ),
         (HealthKind::Setup(why), _) => (why.clone(), IconKind::Warning),
-        (HealthKind::Unreachable, _) => (
-            format!("Serveur injoignable depuis {}", since()),
+        (kind @ (HealthKind::Unreachable | HealthKind::Failed), _) => (
+            failing(*kind == HealthKind::Failed, &since()),
             IconKind::Warning,
         ),
         _ if !s.blocked.is_empty() => (
@@ -144,6 +154,15 @@ fn status(s: &Snapshot) -> (String, IconKind) {
         ),
         (HealthKind::Ok, _) => ("Synchronisé".into(), IconKind::Ok),
         (HealthKind::Unknown, _) => ("Démarrage…".into(), IconKind::Ok),
+    }
+}
+
+/// The status of a failure streak that started at `since`: the network, or anything else.
+fn failing(other: bool, since: &str) -> String {
+    if other {
+        format!("Erreur de synchronisation depuis {since} (voir desktop.log)")
+    } else {
+        format!("Serveur injoignable depuis {since}")
     }
 }
 
@@ -196,6 +215,27 @@ Les suppressions faites sur cet appareil seront annulées."
     }
 }
 
+/// Windows keeps a tray tooltip in 128 UTF-16 units, the final NUL included.
+const TOOLTIP_MAX: usize = 127;
+
+/// The longest prefix of `s` that fits in `max` UTF-16 units, cut between chars.
+pub fn utf16_prefix(s: &str, max: usize) -> &str {
+    let mut units = 0;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// True when the menu's entries differ, not just their texts or the checkbox's state: only
+/// then must the menu be rebuilt.
+pub fn menu_changed(old: &TrayView, new: &TrayView) -> bool {
+    old.items != new.items || old.autostart.is_some() != new.autostart.is_some()
+}
+
 pub fn view(s: &Snapshot) -> TrayView {
     let (mut status, icon) = status(s);
     match s.held {
@@ -226,7 +266,7 @@ pub fn view(s: &Snapshot) -> TrayView {
     items.push(item("Quitter", Action::Quit));
     TrayView {
         icon,
-        tooltip: format!("FreeTube HomeSync — {status}"),
+        tooltip: utf16_prefix(&format!("FreeTube HomeSync — {status}"), TOOLTIP_MAX).to_owned(),
         last_sync: format!(
             "Dernière synchro : {}",
             s.last_sync_ms.map_or_else(|| "jamais".into(), local_time)
@@ -240,8 +280,6 @@ pub fn view(s: &Snapshot) -> TrayView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ftsync_client::engine::EngineError;
-    use ftsync_client::server::SyncError;
 
     fn snap() -> Snapshot {
         Snapshot {
@@ -303,6 +341,88 @@ mod tests {
             kind: HealthKind::Ok,
         };
         assert_eq!(h.clone().after(&TickSummary::Skipped, 9), h);
+    }
+
+    #[test]
+    fn only_network_failures_are_unreachable() {
+        let of = |e: SyncError| TickSummary::of(&engine_err(e));
+        assert_eq!(of(SyncError::Rejected(400)), TickSummary::Failed);
+        assert_eq!(of(SyncError::Server(503)), TickSummary::Failed);
+        assert_eq!(of(SyncError::Protocol), TickSummary::Failed);
+        assert_eq!(
+            TickSummary::of(&Err(TickError::Engine(EngineError::EpochChanged))),
+            TickSummary::Failed
+        );
+        assert_eq!(
+            of(SyncError::Unreachable("x".into())),
+            TickSummary::Unreachable
+        );
+    }
+
+    #[test]
+    fn other_failures_keep_the_first_failure_time() {
+        let fail = TickSummary::of(&engine_err(SyncError::Server(500)));
+        let h = Health::default()
+            .after(&TickSummary::Success, 1_000)
+            .after(&fail, 2_000)
+            .after(&fail, 3_000);
+        let v = view(&Snapshot {
+            health: h.clone(),
+            ..snap()
+        });
+        assert_eq!(
+            v.status,
+            format!(
+                "Erreur de synchronisation depuis {} (voir desktop.log)",
+                local_time(2_000)
+            )
+        );
+        assert_eq!(v.icon, IconKind::Warning);
+        let v = view(&Snapshot {
+            health: h.after(&TickSummary::Success, 4_000),
+            ..snap()
+        });
+        assert_eq!((v.status.as_str(), v.icon), ("Synchronisé", IconKind::Ok));
+    }
+
+    #[test]
+    fn tooltip_is_cut_to_127_utf16_units_on_a_char_boundary() {
+        assert_eq!(utf16_prefix("court", 127), "court");
+        let a = "a".repeat(200);
+        assert_eq!(utf16_prefix(&a, 127), &a[..127]);
+        // The emoji is two UTF-16 units: it would end at 128, so it goes.
+        let s = format!("{}😀b", "a".repeat(126));
+        assert_eq!(utf16_prefix(&s, 127), &s[..126]);
+        let s = format!("{}😀b", "a".repeat(125));
+        assert_eq!(utf16_prefix(&s, 127), &s[..129]);
+        let v = view(&with(HealthKind::Setup("é".repeat(300))));
+        assert!(v.tooltip.encode_utf16().count() <= 127);
+        assert!(v.tooltip.starts_with("FreeTube HomeSync — éé"));
+    }
+
+    #[test]
+    fn menu_changes_only_with_items_or_the_checkbox() {
+        let base = view(&Snapshot {
+            autostart: Some(true),
+            ..with(HealthKind::Ok)
+        });
+        let texts_only = view(&Snapshot {
+            autostart: Some(false),
+            last_sync_ms: Some(5),
+            held: 3,
+            ..with(HealthKind::Unreachable)
+        });
+        assert!(!menu_changed(&base, &texts_only));
+        let no_checkbox = TrayView {
+            autostart: None,
+            ..base.clone()
+        };
+        assert!(menu_changed(&base, &no_checkbox));
+        let login = view(&Snapshot {
+            autostart: Some(true),
+            ..with(HealthKind::LoginRequired)
+        });
+        assert!(menu_changed(&base, &login));
     }
 
     #[test]
