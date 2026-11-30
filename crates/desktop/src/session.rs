@@ -46,6 +46,8 @@ impl Autostart {
         auto_launch::AutoLaunchBuilder::new()
             .set_app_name(APP_NAME)
             .set_app_path(path)
+            // The user's Run key only: the default tries HKLM first when it may.
+            .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
             .build()
             .map(Self)
             .map_err(|e| format!("auto-launch refused {path}: {e}"))
