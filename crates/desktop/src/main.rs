@@ -289,6 +289,15 @@ impl Drop for LoginBusy {
     }
 }
 
+/// The address box's starting text. Never empty: with an empty default, zenity and yad mask
+/// the field like a password.
+fn address_default(current: Option<&str>) -> String {
+    current
+        .filter(|url| !url.is_empty())
+        .unwrap_or("https://")
+        .to_owned()
+}
+
 fn login(app: &App) {
     if LOGIN_BUSY.swap(true, Ordering::SeqCst) {
         return;
@@ -306,7 +315,7 @@ fn login(app: &App) {
         .ok()
         .and_then(|c| c.server_url);
     let first = current.is_none();
-    let mut answer = current.unwrap_or_default();
+    let mut answer = address_default(current.as_deref());
     let server_url = loop {
         let Some(input) = dialog::input("Adresse du serveur de synchronisation :", &answer) else {
             return;
@@ -318,7 +327,7 @@ fn login(app: &App) {
                     "Adresse invalide : elle doit commencer par https:// \
                      (ex. https://freetube.example.com).\n{e}"
                 ));
-                answer = input;
+                answer = address_default(Some(&input));
             }
         }
     };
@@ -482,6 +491,18 @@ fn fatal(message: &str) -> ! {
 mod tests {
     use super::*;
     use ftsync_desktop::view::IconKind;
+
+    #[test]
+    fn address_default_is_never_empty() {
+        assert_eq!(address_default(None), "https://");
+        assert_eq!(address_default(Some("")), "https://");
+        assert_eq!(
+            address_default(Some("https://freetube.example.com")),
+            "https://freetube.example.com"
+        );
+        // Submitted as is, it is refused like any invalid address, so the prompt comes back.
+        assert!(check_url(&address_default(None)).is_err());
+    }
 
     #[test]
     fn menu_ids_lead_back_to_their_action() {
