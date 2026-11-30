@@ -265,3 +265,25 @@ contractuelles.
   une nouvelle connexion.
 - **Playlists protégées** : ne jamais supprimer localement une playlist
   `protected` même si une tombstone arrive.
+
+## Retours de l'application de bureau (plan 2b)
+
+- **Texte des boîtes de dialogue** : tinyfiledialogs refuse tout message
+  contenant `'` ou `"` (« INVALID MESSAGE WITH QUOTES ») et, sous Linux, passe le
+  texte à zenity via un shell. Tout texte affiché, y compris les erreurs venant
+  du serveur, passe donc par un unique assainisseur ; le serveur est une
+  frontière de confiance.
+- **Saisie masquée** : sous Linux, une boîte de saisie au défaut vide est
+  masquée comme un mot de passe ; l'adresse du serveur est pré-remplie
+  (`https://`).
+- **Windows** : la boîte de saisie de tinyfiledialogs dépend de VBScript, que
+  Microsoft désactivera par défaut ; une vraie boîte native est à prévoir
+  (plan 3). Le démarrage de session s'inscrit pour l'utilisateur courant
+  seulement (HKCU), avec le chemin de l'exe : l'installer d'abord dans un
+  dossier définitif.
+- **Appareil déjà inscrit via le CLI** : l'application reprend sa config et son
+  état sans rien redemander, mais ne s'inscrit pas d'elle-même au démarrage de
+  session (case à cocher). Vérifié sur le Windows de Vianney le 2026-11-30.
+- **NixOS** : le démarrage est géré par le module home-manager ;
+  `FTSYNC_AUTOSTART_MANAGED=1` est posé par le paquet lui-même, pour qu'une
+  instance lancée depuis le menu ne s'inscrive pas avec un chemin du store.
