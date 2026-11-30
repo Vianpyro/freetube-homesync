@@ -27,8 +27,12 @@ pub fn newer(current: &str, tag: &str) -> bool {
 }
 
 pub async fn latest(client: &reqwest::Client) -> Option<Update> {
+    latest_from(client, URL, env!("CARGO_PKG_VERSION")).await
+}
+
+async fn latest_from(client: &reqwest::Client, url: &str, current: &str) -> Option<Update> {
     let release: Release = client
-        .get(URL)
+        .get(url)
         .header("User-Agent", "freetube-homesync")
         .timeout(Duration::from_secs(10))
         .send()
@@ -43,7 +47,7 @@ pub async fn latest(client: &reqwest::Client) -> Option<Update> {
         .tag_name
         .strip_prefix('v')
         .unwrap_or(&release.tag_name);
-    newer(env!("CARGO_PKG_VERSION"), &release.tag_name).then(|| Update {
+    newer(current, &release.tag_name).then(|| Update {
         version: version.to_string(),
         url: release.html_url,
     })
@@ -51,7 +55,77 @@ pub async fn latest(client: &reqwest::Client) -> Option<Update> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{Update, latest_from, newer};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+
+    /// Serves `/` on a local port; 200 JSON only for the expected user agent.
+    async fn serve(status: StatusCode) -> String {
+        let app = Router::new().route(
+            "/",
+            get(move |h: HeaderMap| async move {
+                if status != StatusCode::OK || h["user-agent"] != "freetube-homesync" {
+                    return (StatusCode::NOT_FOUND, String::new());
+                }
+                (
+                    StatusCode::OK,
+                    r#"{"tag_name":"v0.2.0","html_url":"https://x/r"}"#.to_string(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn offer() -> Option<Update> {
+        Some(Update {
+            version: "0.2.0".into(),
+            url: "https://x/r".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn latest_offers_a_newer_release() {
+        let url = serve(StatusCode::OK).await;
+        assert_eq!(
+            latest_from(&reqwest::Client::new(), &url, "0.1.0").await,
+            offer()
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_ignores_the_same_version() {
+        let url = serve(StatusCode::OK).await;
+        assert_eq!(
+            latest_from(&reqwest::Client::new(), &url, "0.2.0").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_ignores_a_missing_release() {
+        let url = serve(StatusCode::NOT_FOUND).await;
+        assert_eq!(
+            latest_from(&reqwest::Client::new(), &url, "0.1.0").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_sends_a_user_agent() {
+        // serve() answers 200 only when the header matches, so a newer offer proves it.
+        let url = serve(StatusCode::OK).await;
+        assert!(
+            latest_from(&reqwest::Client::new(), &url, "0.1.0")
+                .await
+                .is_some()
+        );
+    }
 
     #[test]
     fn detects_newer_numerically() {

@@ -12,3 +12,7 @@ ftsync-client = { path = "../client" }
 ftsync-core = { path = "../core" }
 reqwest = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["net"] }

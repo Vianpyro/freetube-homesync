@@ -946,10 +946,12 @@ dependencies = [
 name = "ftsync-desktop"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "ftsync-client",
  "ftsync-core",
  "reqwest",
  "serde",
+ "tokio",
 ]
 
 [[package]]
