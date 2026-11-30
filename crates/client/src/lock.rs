@@ -29,13 +29,21 @@ pub struct InstanceLock {
 /// # Errors
 /// `Busy` when another holder has the lock, `Io` when the file cannot be created or locked.
 pub fn lock_instance(dir: &Path) -> Result<InstanceLock, LockError> {
+    lock_file(dir, FILE)
+}
+
+/// Same as `lock_instance` for another lock file in `dir` (e.g. the desktop app's own).
+///
+/// # Errors
+/// As for `lock_instance`.
+pub fn lock_file(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
     std::fs::create_dir_all(dir)?;
     // No truncation: another process may hold the file locked (an error on Windows).
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(dir.join(FILE))?;
+        .open(dir.join(name))?;
     if file.try_lock_exclusive()? {
         Ok(InstanceLock { _file: file })
     } else {

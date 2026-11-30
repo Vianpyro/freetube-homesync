@@ -30,5 +30,6 @@ tempfile = "3"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 clap = { version = "4", features = ["derive"] }
 fs4 = "0.13"
+auto-launch = "0.6"
 webbrowser = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

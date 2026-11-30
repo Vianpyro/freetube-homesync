@@ -12,7 +12,9 @@ ftsync-client = { path = "../client" }
 ftsync-core = { path = "../core" }
 reqwest = { workspace = true }
 serde = { workspace = true }
+auto-launch = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
