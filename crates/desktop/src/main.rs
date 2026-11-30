@@ -303,14 +303,6 @@ fn login(app: &App) {
         return;
     }
     let _busy = LoginBusy;
-    #[cfg(windows)]
-    if vbscript_missing() {
-        error(
-            "VBScript est désactivé sur cet ordinateur : la fenêtre de saisie de l'adresse ne \
-             peut pas s'ouvrir.\nConnectez-vous depuis un terminal : ftsync login https://…",
-        );
-        return;
-    }
     let current = Config::load(&app.paths.config)
         .ok()
         .and_then(|c| c.server_url);
@@ -364,13 +356,6 @@ fn unblock(app: &App, restore: bool) {
     if yes && app.command(cmd) {
         app.wake.notify_one();
     }
-}
-
-/// The Windows input box runs a generated .vbs: without VBScript it never returns.
-#[cfg(windows)]
-fn vbscript_missing() -> bool {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    !Path::new(&root).join(r"System32\vbscript.dll").exists()
 }
 
 async fn watch_updates(proxy: EventLoopProxy<UiEvent>) {

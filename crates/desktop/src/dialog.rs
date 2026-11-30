@@ -5,7 +5,7 @@ use tinyfiledialogs::{MessageBoxIcon, YesNo};
 
 const TITLE: &str = "FreeTube HomeSync";
 
-/// tinyfiledialogs answers from static buffers (and, on Windows, one shared `tinyfd.vbs`).
+/// tinyfiledialogs answers from static buffers; the Windows address box stays one at a time too.
 static DIALOG: Mutex<()> = Mutex::new(());
 
 /// `s` made safe for tinyfiledialogs: it shows « INVALID MESSAGE WITH QUOTES » for any quote,
@@ -47,8 +47,17 @@ pub fn ask(question: &str) -> bool {
 /// `None` on Cancel.
 pub fn input(prompt: &str, default: &str) -> Option<String> {
     let _one = lock();
+    input_box(TITLE, prompt, default)
+}
+
+/// Windows has its own box: tinyfiledialogs' one runs a VBScript, which Windows is removing.
+#[cfg(windows)]
+use crate::dialog_win::input as input_box;
+
+#[cfg(not(windows))]
+fn input_box(title: &str, prompt: &str, default: &str) -> Option<String> {
     tinyfiledialogs::input_box(
-        &dialog_text(TITLE),
+        &dialog_text(title),
         &dialog_text(prompt),
         &dialog_text(default),
     )
