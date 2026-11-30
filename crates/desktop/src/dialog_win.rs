@@ -34,8 +34,9 @@ pub fn input(title: &str, message: &str, default: &str) -> Option<String> {
     ANSWER.set(None);
     // SAFETY: a null name asks for the handle of this process's own exe; nothing is borrowed.
     let module = unsafe { GetModuleHandleW(ptr::null()) };
-    // SAFETY: `aligned` is a complete DLGTEMPLATE (see `template`), DWORD-aligned and alive
-    // until this modal call returns; `dialog_proc` has the DLGPROC signature.
+    // SAFETY: `aligned` is a complete DLGTEMPLATE (see `template`, which keeps NUL and U+FFFF
+    // out of the texts whatever the caller passes), DWORD-aligned and alive until this modal
+    // call returns; `dialog_proc` has the DLGPROC signature.
     let shown = unsafe {
         DialogBoxIndirectParamW(
             module,
@@ -101,7 +102,14 @@ fn template(title: &str, message: &str, default: &str) -> Vec<u16> {
 
     let mut t = Vec::new();
     let dword = |t: &mut Vec<u16>, v: u32| t.extend([v as u16, (v >> 16) as u16]);
-    let text = |t: &mut Vec<u16>, s: &str| t.extend(s.encode_utf16().chain([0]));
+    // Without NUL (it would end the string early) nor U+FFFF (it would read as an ordinal).
+    let text = |t: &mut Vec<u16>, s: &str| {
+        t.extend(
+            s.encode_utf16()
+                .filter(|&w| w != 0 && w != 0xFFFF)
+                .chain([0]),
+        )
+    };
     let style = WS_POPUP
         | WS_CAPTION
         | WS_SYSMENU
@@ -179,18 +187,30 @@ mod tests {
     fn template_lays_out_the_four_controls() {
         let msg = "Adresse du serveur de synchronisation :";
         let t = template("FreeTube HomeSync", msg, "https://exemple.fr");
+        walk(&t, "FreeTube HomeSync", msg, "https://exemple.fr");
+    }
+
+    /// A NUL would end a string early and U+FFFF read as an ordinal: the walk would derail.
+    #[test]
+    fn template_drops_nul_and_ffff_from_the_texts() {
+        let t = template("Free\0Tube", "\u{FFFF}Adresse\0 :", "https://a\0b");
+        walk(&t, "FreeTube", "Adresse :", "https://ab");
+    }
+
+    /// Asserts `t` is the dialog with these texts, walking it field by field to its end.
+    fn walk(t: &[u16], title: &str, msg: &str, default: &str) {
         assert!(t.len() > 9, "{t:?}");
         assert_eq!(t[4], 4, "cdit"); // after style and exstyle, 2 DWORDs
         let mut at = 9;
         assert_eq!(&t[at..at + 2], [0, 0], "no menu, default class");
         at += 2;
-        assert_eq!(string(&t, &mut at), "FreeTube HomeSync");
+        assert_eq!(string(t, &mut at), title);
         assert_eq!(t[at], 9, "point size");
         at += 1;
-        assert_eq!(string(&t, &mut at), "Segoe UI");
+        assert_eq!(string(t, &mut at), "Segoe UI");
         let items = [
             (0x0082, -1i16 as u16, msg),
-            (0x0081, ID_EDIT as u16, "https://exemple.fr"),
+            (0x0081, ID_EDIT as u16, default),
             (0x0080, IDOK as u16, "OK"),
             (0x0080, IDCANCEL as u16, "Annuler"),
         ];
@@ -200,7 +220,7 @@ mod tests {
             at += 9;
             assert_eq!(&t[at..at + 2], [0xFFFF, atom], "{text}");
             at += 2;
-            assert_eq!(string(&t, &mut at), text);
+            assert_eq!(string(t, &mut at), text);
             assert_eq!(t[at], 0, "no creation data after {text}");
             at += 1;
         }
