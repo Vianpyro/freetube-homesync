@@ -287,3 +287,24 @@ contractuelles.
 - **NixOS** : le démarrage est géré par le module home-manager ;
   `FTSYNC_AUTOSTART_MANAGED=1` est posé par le paquet lui-même, pour qu'une
   instance lancée depuis le menu ne s'inscrive pas avec un chemin du store.
+
+## Retours de la CI et des releases (plan 3)
+
+- **Robot de release et protection de `main`** : `release.sh` pousse lui-même le
+  commit de version avec `GITHUB_TOKEN` ; une règle qui exige un check ou une PR
+  sur `main` bloque toutes les releases après la première. La règle est donc
+  désactivée ; la CI tourne quand même sur chaque PR et chaque push.
+- **Titre de PR** : il devient le sujet du commit de fusion et décide du bump ;
+  il est vérifié par le même hook que les messages de commit (`pr-title.yml`).
+- **« Latest » seulement avec les binaires** : la release est créée sans être
+  « latest » et `binaries.yml` la promeut après l'upload, pour que le lien
+  « dernière version » et l'avis de nouvelle version ne pointent jamais vers une
+  page vide.
+- **macOS** : app universelle (`lipo`) signée ad hoc (`codesign -s -`), sans
+  identité ni notarisation : Apple Silicon refuse le code arm64 non signé ;
+  Gatekeeper demande toujours « clic droit → Ouvrir ».
+- **Wine** : celui de Debian bookworm (8.0) ne lance pas les binaires Rust
+  récents (`bcryptprimitives.dll`) ; les tests propres à Windows sont compilés en
+  CI mais exécutés seulement en local sous Wine 10.
+- **Première release** : v0.1.0, le 2026-12-01, chaîne complète sans
+  intervention (CI → Release → Binaries + Image).
