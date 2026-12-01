@@ -26,6 +26,7 @@ async fn fetch(addr: SocketAddr) -> reqwest::Result<(reqwest::StatusCode, String
     let resp = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()?
         .get(format!("http://{addr}/healthz"))
         .send()

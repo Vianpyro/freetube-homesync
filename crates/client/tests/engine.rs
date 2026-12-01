@@ -1,6 +1,12 @@
 mod common;
 
-use std::{cell::Cell, collections::VecDeque, fs, sync::atomic::Ordering};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::PathBuf,
+    sync::atomic::Ordering,
+};
 
 use common::{MemDataDir, StoreServer};
 use ftsync_client::{
@@ -14,6 +20,7 @@ use ftsync_core::{
     api::MAX_PULL_LIMIT,
     merge::Change,
     model::{Collection, EntryKey, FileKind},
+    nedb::Datafile,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -795,7 +802,11 @@ fn closed() -> StartsAt {
 }
 
 fn history_doc(e: &TestEngine, id: &str) -> Option<Value> {
-    e.data.files.lock().unwrap()[&FileKind::History]
+    history_doc_in(&e.data, id)
+}
+
+fn history_doc_in(data: &MemDataDir, id: &str) -> Option<Value> {
+    data.files.lock().unwrap()[&FileKind::History]
         .docs
         .get(id)
         .cloned()
@@ -1452,4 +1463,94 @@ async fn an_unrecordable_sync_time_does_not_fail_the_sync() {
     assert_eq!(e.observe().await.unwrap().pushed, 1);
     assert!(e.apply(&closed()).await.is_ok());
     assert_eq!(e.store.last_sync(), None);
+}
+
+/// Writes the files, then the process dies before the state is saved: a directory where
+/// `Store::save` puts its temporary file makes that save fail, as a crash would skip it.
+struct DiesAfterWrite {
+    inner: MemDataDir,
+    blocker: PathBuf,
+}
+
+impl DataDir for DiesAfterWrite {
+    fn read_all(&self) -> Result<BTreeMap<FileKind, Datafile>, DataDirError> {
+        self.inner.read_all()
+    }
+
+    fn write_all(&self, files: &BTreeMap<FileKind, Datafile>) -> Result<(), DataDirError> {
+        self.inner.write_all(files)?;
+        fs::create_dir(&self.blocker).unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn crash_after_write_does_not_restamp_the_written_values() {
+    let (_t, e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    let Engine {
+        data,
+        server,
+        store,
+        ..
+    } = e;
+    let blocker = store.dir.join("state.json.tmp");
+    let e = Engine {
+        data: DiesAfterWrite {
+            inner: data,
+            blocker: blocker.clone(),
+        },
+        server,
+        store,
+        clock: t2,
+    };
+    assert!(matches!(
+        e.apply(&closed()).await,
+        Err(EngineError::State(_))
+    ));
+    assert_eq!(
+        history_doc_in(&e.data.inner, "h-vid1"),
+        Some(history("vid1", 999))
+    );
+
+    // Restarted, with FreeTube running on the files just written.
+    fs::remove_dir(&blocker).unwrap();
+    let e = Engine { clock: t3, ..e };
+    let r = e.observe().await.unwrap();
+    assert_eq!(r.pushed, 0, "the written value is not an edit");
+    assert_eq!(e.server.pushed().len(), SEEDED);
+    assert!(e.store.load().unwrap().0.outbox.is_empty());
+}
+
+#[tokio::test]
+async fn real_edit_drops_the_written_mark() {
+    let (_t, mut e) = synced().await;
+    e.server.remote(&[from_other_device(
+        hkey("vid1"),
+        Some(history("vid1", 999)),
+        t2(),
+    )]);
+    e.clock = t2;
+    assert!(!e.apply(&starts_at(3)).await.unwrap().applied);
+
+    // FreeTube kept the written value; the user watches on, then goes back to it.
+    e.data.put(FileKind::History, history("vid1", 1500));
+    e.clock = t3;
+    assert_eq!(e.observe().await.unwrap().pushed, 1);
+    e.data.put(FileKind::History, history("vid1", 999));
+    e.clock = t4;
+    assert_eq!(
+        e.observe().await.unwrap().pushed,
+        1,
+        "a return to it is an edit"
+    );
+    let latest = e.server.latest(&hkey("vid1")).unwrap();
+    assert_eq!(
+        (latest.doc, latest.changed_at),
+        (Some(history("vid1", 999)), t4())
+    );
 }

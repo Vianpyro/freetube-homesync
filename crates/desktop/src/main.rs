@@ -111,6 +111,22 @@ fn main() {
             .inspect_err(|e| tracing::warn!("session start cannot be registered: {e}"))
             .ok()
     };
+    // The first launch of the app, even on a device the CLI enrolled already. The marker is
+    // written on success only, so a failed registration is tried again next launch.
+    let marker = paths.state.join("desktop.started");
+    if let Some(a) = autostart
+        .as_ref()
+        .filter(|_| session::should_register(marker.exists(), managed))
+    {
+        match a
+            .set(true)
+            .map_err(|e| e.to_string())
+            .and_then(|()| std::fs::write(&marker, "").map_err(|e| e.to_string()))
+        {
+            Ok(()) => {}
+            Err(e) => tracing::warn!("session start not registered: {e}"),
+        }
+    }
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let runtime =
         tokio::runtime::Runtime::new().unwrap_or_else(|e| fatal(&format!("Erreur : {e}")));
@@ -137,6 +153,7 @@ fn main() {
     })));
 
     let (mut shown, mut health, mut latest) = (None::<Shown>, Health::default(), None);
+    let mut unreadable = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -162,7 +179,7 @@ fn main() {
             }
             _ => return,
         }
-        refresh(&app, &mut shown, &health, latest.as_ref());
+        refresh(&app, &mut shown, &health, latest.as_ref(), &mut unreadable);
     });
 }
 
@@ -181,9 +198,15 @@ struct Entries {
 
 /// Reads the snapshot again and shows it, touching only what changed. The first call builds
 /// the tray (once the loop runs, as tray-icon's tao example does) and, on a first run, logs in.
-fn refresh(app: &Arc<App>, shown: &mut Option<Shown>, health: &Health, latest: Option<&Update>) {
+fn refresh(
+    app: &Arc<App>,
+    shown: &mut Option<Shown>,
+    health: &Health,
+    latest: Option<&Update>,
+    unreadable: &mut bool,
+) {
     let autostart = app.autostart.as_ref().map(Autostart::is_enabled);
-    let snap = snapshot(&app.paths, health, latest, autostart);
+    let snap = snapshot(&app.paths, health, latest, autostart, unreadable);
     let v = view(&snap);
     let Some(s) = shown else {
         let (menu, entries) = menu(&v);
@@ -306,7 +329,6 @@ fn login(app: &App) {
     let current = Config::load(&app.paths.config)
         .ok()
         .and_then(|c| c.server_url);
-    let first = current.is_none();
     let mut answer = address_default(current.as_deref());
     let server_url = loop {
         let Some(input) = dialog::input("Adresse du serveur de synchronisation :", &answer) else {
@@ -327,13 +349,6 @@ fn login(app: &App) {
         return;
     }
     app.wake.notify_one();
-    // Spec: the client registers for session start, from its first login on.
-    if first
-        && let Some(a) = &app.autostart
-        && let Err(e) = a.set(true)
-    {
-        tracing::warn!("session start not registered: {e}");
-    }
 }
 
 /// `ConfirmDeletions`, or with `restore` the `Restore`, once the user said yes.

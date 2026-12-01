@@ -6,8 +6,11 @@ use ftsync_client::config::Config;
 use ftsync_client::daemon::{TickError, TickResult, outcome};
 use ftsync_client::engine::EngineError;
 use ftsync_client::server::SyncError;
-use ftsync_client::sync::Outcome;
+use ftsync_client::sync::{Outcome, notice_once};
 use ftsync_core::model::Collection;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use std::path::Path;
 
 /// A `TickResult` reduced to what the view needs; unlike `TickResult` it is `Send`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,24 +184,47 @@ pub fn snapshot(
     health: &Health,
     update: Option<&Update>,
     autostart: Option<bool>,
+    unreadable: &mut bool,
 ) -> Snapshot {
     let store = paths.store();
-    let (blocked, held, push_refused) = match store.load() {
-        Ok((s, _)) => (s.blocked, s.held.len(), s.push_refused),
-        Err(e) => {
-            tracing::warn!("state unreadable for the tray: {e}");
-            (Vec::new(), 0, None)
-        }
-    };
+    let head = read_head(&store.dir.join("state.json"));
+    // One warning per streak of unreadable reads: the tray reads on every refresh.
+    if notice_once(unreadable, head.is_err())
+        && let Err(e) = &head
+    {
+        tracing::warn!("state unreadable for the tray: {e}");
+    }
+    let head = head.unwrap_or_default();
     Snapshot {
         configured: Config::load(&paths.config).is_ok_and(|c| c.server_url.is_some()),
         health: health.clone(),
         last_sync_ms: store.last_sync(),
-        blocked,
-        held,
-        push_refused,
+        blocked: head.blocked,
+        held: head.held.len(),
+        push_refused: head.push_refused,
         update: update.cloned(),
         autostart,
+    }
+}
+
+/// What the tray needs of `state.json`: its other fields (the base runs to megabytes) are
+/// skipped without being built. The version is not checked: a format change that matters here
+/// would rename these fields, and a missing one is an error, shown as unreadable.
+#[derive(Default, Deserialize)]
+struct Head {
+    blocked: Vec<Collection>,
+    /// Only counted.
+    held: Vec<IgnoredAny>,
+    #[serde(default)]
+    push_refused: Option<u16>,
+}
+
+/// An absent file is the defaults; an unreadable one an error.
+fn read_head(file: &Path) -> Result<Head, String> {
+    match std::fs::File::open(file) {
+        Ok(f) => serde_json::from_reader(std::io::BufReader::new(f)).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Head::default()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -584,7 +610,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let paths = Paths::new(t.path(), t.path(), std::time::Duration::ZERO);
         let health = with(HealthKind::Ok).health;
-        let s = snapshot(&paths, &health, None, Some(true));
+        let s = snapshot(&paths, &health, None, Some(true), &mut false);
         assert!(!s.configured);
         assert_eq!((s.blocked.len(), s.held, s.push_refused), (0, 0, None));
         assert_eq!((s.last_sync_ms, s.autostart), (None, Some(true)));
@@ -602,13 +628,73 @@ mod tests {
             version: "9".into(),
             url: "u".into(),
         };
-        let s = snapshot(&paths, &health, Some(&u), None);
+        let s = snapshot(&paths, &health, Some(&u), None, &mut false);
         assert!(s.configured);
         assert_eq!(
             (s.last_sync_ms, s.update, s.autostart),
             (Some(42), Some(u), None)
         );
         assert!(s.blocked.is_empty());
+    }
+
+    /// A saved state with a big base, three held changes and a refusal, beside what the full
+    /// loader reads from it.
+    fn heavy_state(dir: &std::path::Path) -> ftsync_client::state::State {
+        let paths = Paths::new(dir, dir, std::time::Duration::ZERO);
+        let store = paths.store();
+        let (state, base) = store.load().unwrap();
+        store.save(&state, &base).unwrap();
+        let file = dir.join("state.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let key = |i: usize| serde_json::json!({"collection": "history", "parent": null, "id": i.to_string()});
+        let change = |i: usize| {
+            serde_json::json!({"id": uuid_of(i), "key": key(i), "doc": null,
+                "changed_at": 7, "device_id": uuid_of(0)})
+        };
+        doc["blocked"] = serde_json::json!(["history", "playlists"]);
+        doc["held"] = (0..3).map(change).collect();
+        doc["push_refused"] = 413.into();
+        doc["base"] = (0..20_000)
+            .map(|i| serde_json::json!([key(i), {"videoId": i, "title": "x".repeat(40)}]))
+            .collect();
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        store.load().unwrap().0
+    }
+
+    fn uuid_of(i: usize) -> String {
+        format!("00000000-0000-4000-8000-{i:012}")
+    }
+
+    #[test]
+    fn head_only_read_matches_the_full_load() {
+        let t = tempfile::tempdir().unwrap();
+        let full = heavy_state(t.path());
+        let paths = Paths::new(t.path(), t.path(), std::time::Duration::ZERO);
+        let s = snapshot(&paths, &Health::default(), None, None, &mut false);
+        assert_eq!(s.blocked, full.blocked);
+        assert_eq!(
+            (s.held, s.push_refused),
+            (full.held.len(), full.push_refused)
+        );
+        assert_eq!((s.blocked.len(), s.held, s.push_refused), (2, 3, Some(413)));
+    }
+
+    #[test]
+    fn an_unreadable_state_is_warned_about_once_per_streak() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::new(t.path(), t.path(), std::time::Duration::ZERO);
+        let file = t.path().join("state.json");
+        let mut warned = false;
+        let read = |warned: &mut bool| snapshot(&paths, &Health::default(), None, None, warned);
+        std::fs::write(&file, "not json").unwrap();
+        read(&mut warned);
+        assert!(warned);
+        // A second unreadable read is the same streak: `notice_once` would not speak again.
+        assert!(!notice_once(&mut warned, true));
+        std::fs::remove_file(&file).unwrap();
+        read(&mut warned);
+        assert!(!warned);
     }
 
     #[test]
@@ -620,7 +706,7 @@ mod tests {
         state.blocked = vec![Collection::History];
         state.push_refused = Some(413);
         store.save(&state, &base).unwrap();
-        let s = snapshot(&paths, &Health::default(), None, None);
+        let s = snapshot(&paths, &Health::default(), None, None, &mut false);
         assert_eq!(s.blocked, [Collection::History]);
         assert_eq!(s.push_refused, Some(413));
     }

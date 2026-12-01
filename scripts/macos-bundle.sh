@@ -7,7 +7,9 @@ set -eu
 [ $# -eq 2 ] || { echo "usage: $0 <version> <out.zip>" >&2; exit 2; }
 version=$1 out=$2
 root=$(cd "$(dirname "$0")/.." && pwd)
-app=$(mktemp -d)/"FreeTube HomeSync.app"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+app=$tmp/"FreeTube HomeSync.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"

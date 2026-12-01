@@ -13,6 +13,6 @@ exec docker run --rm \
   -v ftsync-target-linux:/w/target \
   -e CARGO_PROFILE_RELEASE_STRIP=true \
   ftsync-dev sh -c 'set -e
-    cargo build --release -p ftsync-client -p ftsync-desktop
+    cargo build --locked --release -p ftsync-client -p ftsync-desktop
     mkdir -p dist/linux
     cp target/release/ftsync target/release/freetube-homesync dist/linux/'

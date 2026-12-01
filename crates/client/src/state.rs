@@ -27,9 +27,9 @@ pub struct State {
     /// detection so a retry keeps its id and time (latest per key).
     #[serde(default, with = "pairs")]
     pub outbox: BTreeMap<EntryKey, Change>,
-    /// What an aborted apply left in FreeTube's files (FreeTube started right after the
-    /// write), so that seeing it later is not taken for a local edit. Cleared by a committed
-    /// write and by the next observe with FreeTube closed.
+    /// What an apply wrote into FreeTube's files, saved before the write so that an aborted
+    /// or crashed apply's values are not taken for local edits later. Cleared by a committed
+    /// write and by the next observe with FreeTube closed; a key leaves it on a real edit.
     #[serde(default, with = "pairs")]
     pub written: BTreeMap<EntryKey, Option<Value>>,
     /// Rejected changes: shown by `status`, never sent again.
