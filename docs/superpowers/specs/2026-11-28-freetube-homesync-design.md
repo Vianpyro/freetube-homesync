@@ -276,9 +276,9 @@ contractuelles.
 - **Saisie masquée** : sous Linux, une boîte de saisie au défaut vide est
   masquée comme un mot de passe ; l'adresse du serveur est pré-remplie
   (`https://`).
-- **Windows** : la boîte de saisie de tinyfiledialogs dépend de VBScript, que
-  Microsoft désactivera par défaut ; une vraie boîte native est à prévoir
-  (plan 3). Le démarrage de session s'inscrit pour l'utilisateur courant
+- **Windows** : la boîte de saisie de l'adresse est une boîte de dialogue Win32
+  native, car celle de tinyfiledialogs dépend de VBScript, que Microsoft
+  désactive (plan 3). Le démarrage de session s'inscrit pour l'utilisateur courant
   seulement (HKCU), avec le chemin de l'exe : l'installer d'abord dans un
   dossier définitif.
 - **Appareil déjà inscrit via le CLI** : l'application reprend sa config et son

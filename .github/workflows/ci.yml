@@ -1,0 +1,154 @@
+# Every check of a change. "gate" sums them up: the one check a ruleset needs to require.
+# Pull requests from forks get a read-only token and no secret: nothing here needs more.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Every tracked script, so a new one is checked without being listed here
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' '.githooks/*' | xargs -0 shellcheck
+
+      # The commit-msg hook, for the commits that skipped it: web editor, another clone.
+      # No range on a new branch (all-zero "before"): nothing to compare with.
+      - name: Commit messages
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          RANGE: ${{ github.event.pull_request.base.sha || github.event.before }}..${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "$RANGE" in 0000000*) exit 0 ;; esac
+          for sha in $(git rev-list "$RANGE"); do
+            git log -1 --format=%B "$sha" > "$RUNNER_TEMP/message"
+            sh .githooks/commit-msg "$RUNNER_TEMP/message"
+          done
+
+      # Secrets in the commits pushed
+      - name: Secrets
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          RANGE: ${{ github.event.pull_request.base.sha || github.event.before }}..${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "$RANGE" in 0000000*) RANGE=${RANGE#*..} ;; esac
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" -w /repo \
+            zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --redact --no-banner --log-opts="$RANGE" .
+
+      # The commit-msg hook and the version bump rule of release.sh
+      - name: Release
+        run: bash tests/release/check.sh
+
+      - name: Workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+
+      # Template injection, excessive permissions, unpinned or impostor actions, cache poisoning
+      - name: Workflow security
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run --spec zizmor==1.32.0 zizmor --format=github .
+
+  # Format, lints and tests, in the ftsync-dev container (scripts/cargo.sh)
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Format
+        run: scripts/cargo.sh fmt --all -- --check
+
+      - name: Clippy
+        run: scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: scripts/cargo.sh test --workspace
+
+  # Proves the Windows cross-compilation the release relies on
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cross-compile
+        run: scripts/windows.sh
+
+  # The flake: its checks and the package the NixOS module installs. In a container started here,
+  # since harden-runner and the other actions need a runner with Node.js.
+  nix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The checkout belongs to another user than root: git refuses it without safe.directory,
+      # and a flake needs a git tree to see its files.
+      - name: Flake
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 sh -euc '
+              git config --global --add safe.directory /repo
+              nix --extra-experimental-features "nix-command flakes" flake check
+              nix --extra-experimental-features "nix-command flakes" build .#default'
+
+  # The only required check
+  gate:
+    if: always()
+    needs: [lint, rust, windows, nix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null

@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ftsync_client::auth::{AuthError, SecretStore, Slot};
+use ftsync_client::auth::{AuthError, OidcTokens, SecretStore, Slot};
 use ftsync_core::ServerInfo;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -310,4 +310,12 @@ pub fn browser(page: &Page) -> impl Fn(&str) -> bool + use<> {
 pub async fn landed(page: &Page) -> (u16, String) {
     let handle = page.lock().unwrap().take().unwrap();
     handle.await.unwrap()
+}
+
+pub async fn resumed(idp: &Idp, info: &ServerInfo) -> (OidcTokens<Mem>, Mem) {
+    let store = Mem::with(&idp.valid_refresh());
+    (
+        OidcTokens::resume(info, store.clone()).await.unwrap(),
+        store,
+    )
 }

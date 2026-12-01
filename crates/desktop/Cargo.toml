@@ -1,6 +1,6 @@
 [package]
 name = "ftsync-desktop"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 
 [[bin]]
@@ -25,3 +25,6 @@ tracing-subscriber = { workspace = true }
 tempfile = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

@@ -15,7 +15,7 @@
 }:
 rustPlatform.buildRustPackage {
   pname = "ftsync";
-  inherit ((lib.importTOML ../crates/client/Cargo.toml).package) version;
+  inherit ((lib.importTOML ../Cargo.toml).workspace.package) version;
 
   src = lib.fileset.toSource {
     root = ../.;
