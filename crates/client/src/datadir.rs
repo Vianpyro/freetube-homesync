@@ -105,7 +105,7 @@ impl FsDataDir {
         let ms = found.last().map_or(now, |(newest, _)| now.max(newest + 1));
         let path = self.backup_dir.join(format!("{name}.{ms}"));
         fs::copy(source, &path)?;
-        fs::File::open(&path)?.sync_all()?;
+        fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
         found.push((ms, path));
         let stamps: Vec<u128> = found.iter().map(|(s, _)| *s).collect();
         let keep = kept(&stamps, now.max(ms));
