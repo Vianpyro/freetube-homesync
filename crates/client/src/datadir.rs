@@ -7,7 +7,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ftsync_core::model::FileKind;
 use ftsync_core::nedb::{self, Datafile};
 
-const KEPT_BACKUPS: usize = 5;
+const KEPT_NEWEST: usize = 3;
+const DAY_MS: u128 = 86_400_000;
+const WEEK_MS: u128 = 7 * DAY_MS;
+
+/// Stamps (ms) worth keeping: the newest few, plus the newest one at least a day old and the
+/// newest one at least a week old, so a burst of syncs cannot rotate out the last good copy.
+fn kept(stamps: &[u128], now: u128) -> Vec<u128> {
+    let mut sorted = stamps.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let newest_older_than = |age: u128| sorted.iter().rfind(|&&s| now.saturating_sub(s) >= age);
+    let mut keep: Vec<u128> = sorted.iter().rev().take(KEPT_NEWEST).copied().collect();
+    keep.extend(
+        [DAY_MS, WEEK_MS]
+            .iter()
+            .filter_map(|&a| newest_older_than(a)),
+    );
+    keep.sort_unstable();
+    keep.dedup();
+    keep
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum DataDirError {
@@ -65,6 +85,13 @@ impl FsDataDir {
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, &target)?;
+        self.sync_dir()
+    }
+
+    /// Persists the rename itself; Windows cannot open a directory, hence unix-only.
+    fn sync_dir(&self) -> Result<(), DataDirError> {
+        #[cfg(unix)]
+        fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -78,9 +105,11 @@ impl FsDataDir {
         let ms = found.last().map_or(now, |(newest, _)| now.max(newest + 1));
         let path = self.backup_dir.join(format!("{name}.{ms}"));
         fs::copy(source, &path)?;
+        fs::File::open(&path)?.sync_all()?;
         found.push((ms, path));
-        let excess = found.len().saturating_sub(KEPT_BACKUPS);
-        for (_, old) in found.into_iter().take(excess) {
+        let stamps: Vec<u128> = found.iter().map(|(s, _)| *s).collect();
+        let keep = kept(&stamps, now.max(ms));
+        for (_, old) in found.into_iter().filter(|(s, _)| !keep.contains(s)) {
             fs::remove_file(old)?;
         }
         Ok(())
@@ -254,8 +283,45 @@ mod tests {
         assert!(!d.dir.join("history.db.ftsync-tmp").exists());
     }
 
+    const MIN: u128 = 60_000;
+    const NOW: u128 = 100 * DAY_MS;
+
     #[test]
-    fn keeps_only_five_backups() {
+    fn kept_burst_keeps_the_three_newest() {
+        let stamps: Vec<u128> = (0..10).map(|i| NOW - (10 - i) * MIN).collect();
+        assert_eq!(kept(&stamps, NOW), stamps[7..]);
+    }
+
+    #[test]
+    fn kept_adds_the_newest_day_old_and_week_old() {
+        let (week, day) = (NOW - 10 * DAY_MS, NOW - 2 * DAY_MS);
+        let mut stamps = vec![week, day];
+        stamps.extend((0..5).map(|i| NOW - (5 - i) * MIN));
+        let mut want = vec![week, day];
+        want.extend(&stamps[4..]);
+        assert_eq!(kept(&stamps, NOW), want);
+    }
+
+    #[test]
+    fn kept_dedups_when_one_stamp_covers_both_ages() {
+        let old = NOW - 10 * DAY_MS;
+        let recent = [NOW - 3 * MIN, NOW - 2 * MIN, NOW - MIN];
+        let stamps = [old, recent[0], recent[1], recent[2]];
+        assert_eq!(kept(&stamps, NOW), stamps);
+    }
+
+    #[test]
+    fn kept_age_boundary_is_inclusive() {
+        let edge = NOW - DAY_MS;
+        let stamps = [edge, NOW - 3 * MIN, NOW - 2 * MIN, NOW - MIN];
+        assert_eq!(kept(&stamps, NOW), stamps);
+        let young = NOW - DAY_MS + 1;
+        let stamps = [young, NOW - 3 * MIN, NOW - 2 * MIN, NOW - MIN];
+        assert_eq!(kept(&stamps, NOW), stamps[1..]);
+    }
+
+    #[test]
+    fn keeps_newest_three_and_an_older_backup() {
         let (_t, d) = setup();
         fs::write(
             d.dir.join("history.db"),
@@ -266,13 +332,23 @@ mod tests {
         fs::create_dir(&d.backup_dir).unwrap();
         fs::write(d.backup_dir.join("settings.db.1"), "x").unwrap();
         fs::write(d.backup_dir.join("history.db.notanumber"), "x").unwrap();
+        // A two-day-old good copy must outlive a burst of syncs.
+        let two_days_ago = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            - 2 * DAY_MS;
+        fs::write(
+            d.backup_dir.join(format!("history.db.{two_days_ago}")),
+            "old",
+        )
+        .unwrap();
         for n in 1..=7 {
             d.write_all(&one(FileKind::History, file_with("a", n)))
                 .unwrap();
         }
-        let want: Vec<String> = (2..=6)
-            .map(|n| nedb::serialize(&file_with("a", n)))
-            .collect();
+        let mut want = vec!["old".to_owned()];
+        want.extend((4..=6).map(|n| nedb::serialize(&file_with("a", n))));
         assert_eq!(backups_of(&d, "history.db"), want);
         assert!(d.backup_dir.join("settings.db.1").exists());
         assert!(d.backup_dir.join("history.db.notanumber").exists());
