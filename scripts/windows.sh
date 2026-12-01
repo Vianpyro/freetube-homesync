@@ -13,7 +13,7 @@ exec docker run --rm \
   -v ftsync-target-win:/w/target \
   -e CARGO_PROFILE_RELEASE_STRIP=true \
   ftsync-win sh -c 'set -e
-    cargo build --release --target x86_64-pc-windows-gnu -p ftsync-client -p ftsync-desktop
+    cargo build --locked --release --target x86_64-pc-windows-gnu -p ftsync-client -p ftsync-desktop
     # The Windows-only tests and example compile nowhere else (the Linux suite never sees them).
     cargo test --target x86_64-pc-windows-gnu -p ftsync-desktop --no-run
     mkdir -p dist/windows
