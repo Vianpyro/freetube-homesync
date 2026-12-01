@@ -152,14 +152,15 @@ impl<D: DataDir, S: SyncServer> Engine<D, S> {
         if probe.running() {
             return Ok(false);
         }
+        // Saved before writing: after a crash, or with FreeTube keeping these values while
+        // `pending` moves on, seeing them is not taken for an edit.
+        state.written = changes
+            .iter()
+            .map(|c| (c.key.clone(), c.doc.clone()))
+            .collect();
+        self.store.save(state, base)?;
         self.data.write_all(&files)?;
         if probe.running() {
-            // FreeTube may keep these values while `pending` moves on: remember them.
-            state.written = changes
-                .iter()
-                .map(|c| (c.key.clone(), c.doc.clone()))
-                .collect();
-            self.store.save(state, base)?;
             return Ok(false);
         }
         state.written.clear();
@@ -337,19 +338,23 @@ fn detect(
 }
 
 /// Splits off the local values an apply wrote: not edits, re-pushing one would restamp it
-/// (or bring a deleted entry back). Such a value equals what an aborted apply wrote
+/// (or bring a deleted entry back). Such a value equals what an aborted or crashed apply wrote
 /// (`State::written`), which FreeTube may have loaded and kept while `pending` moved on; with
 /// FreeTube closed it may also equal its `pending` value. The split-off values are absorbed
 /// with FreeTube closed; while it runs they are left out, their base kept: FreeTube may yet
 /// compact its older copy back over them. A queued key is never split off: the user went back
-/// to that value, and the queued edit must be replaced, not sent.
-fn split_written(state: &State, d: Diff, phase: Phase) -> (Diff, Diff) {
+/// to that value, and the queued edit must be replaced, not sent. An edit drops its key from
+/// `written`: the user moved on, going back to the written value later is an edit too.
+fn split_written(state: &mut State, d: Diff, phase: Phase) -> (Diff, Diff) {
     let (written, edits): (Diff, Diff) = d.into_iter().partition(|(k, doc)| {
         let was_written = state.written.get(k).is_some_and(|w| same_doc(w, doc));
         let is_pending =
             phase == Phase::Closed && state.pending.get(k).is_some_and(|c| same_doc(&c.doc, doc));
         !state.outbox.contains_key(k) && (was_written || is_pending)
     });
+    for (k, _) in &edits {
+        state.written.remove(k);
+    }
     (edits, written)
 }
 
