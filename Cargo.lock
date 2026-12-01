@@ -1197,6 +1197,7 @@ dependencies = [
  "ftsync-core",
  "reqwest",
  "serde",
+ "serde_json",
  "tao",
  "tempfile",
  "tinyfiledialogs",

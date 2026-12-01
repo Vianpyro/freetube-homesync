@@ -31,6 +31,13 @@ pub fn managed(var: Option<&str>) -> bool {
     var == Some("1")
 }
 
+/// Whether to register session start now: once per install (`desktop.started` absent), unless
+/// a package manager owns it.
+#[must_use]
+pub fn should_register(marker_exists: bool, managed: bool) -> bool {
+    !marker_exists && !managed
+}
+
 /// Thin wrapper over the OS session-start registration; not unit-tested (writes to the user's session).
 pub struct Autostart(auto_launch::AutoLaunch);
 
@@ -82,6 +89,14 @@ mod tests {
         assert!(AppLock::acquire(t.path()).unwrap().is_none());
         drop(first);
         assert!(AppLock::acquire(t.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn registers_only_on_the_first_unmanaged_launch() {
+        assert!(should_register(false, false));
+        assert!(!should_register(true, false));
+        assert!(!should_register(false, true));
+        assert!(!should_register(true, true));
     }
 
     #[test]
